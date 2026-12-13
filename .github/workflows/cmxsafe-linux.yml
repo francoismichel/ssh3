@@ -30,7 +30,7 @@ jobs:
       - name: Check formatting
         shell: bash
         run: |
-          gofmt -w $(git ls-files '*.go')
+          git ls-files -z '*.go' | xargs -0 -r gofmt -w
           git diff --exit-code
 
       - name: Install govulncheck
@@ -51,15 +51,53 @@ jobs:
       - name: Validate CMXsafe release contract
         shell: bash
         run: |
-          ./scripts/build_cmxsafe_release.sh 0.0.0-test "$(git rev-parse HEAD)" "$RUNNER_TEMP/cmxsafe-release"
+          reference_dir="$RUNNER_TEMP/cmxsafe-release-reference"
+          ./scripts/build_cmxsafe_release.sh 0.0.0-test "$(git rev-parse HEAD)" "$reference_dir"
+          ./scripts/build_cmxsafe_release.sh 0.0.0-test "$(git rev-parse HEAD)" dist
+          ./tests/test-release-contract.sh dist
+          diff --recursive --brief "$reference_dir" dist
           jq -e '
             .schema_version == 1 and
             .component == "ssh3-cmxsafe" and
             .protocol.status == "experimental" and
             (.artifacts | length) == 2 and
             ([.artifacts[].arch] | sort) == ["amd64", "arm64"]
-          ' "$RUNNER_TEMP/cmxsafe-release/cmxsafe-component.json"
-          (cd "$RUNNER_TEMP/cmxsafe-release" && sha256sum --check SHA256SUMS)
+          ' dist/cmxsafe-component.json
+
+      - name: Stage unpacked release contents for SBOM
+        shell: bash
+        run: |
+          sbom_root="$RUNNER_TEMP/cmxsafe-sbom-root"
+          mkdir -p "$sbom_root"
+          archives=(dist/*.tar.gz)
+          [[ "${#archives[@]}" -eq 2 ]]
+          for archive in "${archives[@]}"; do
+            tar -xzf "$archive" -C "$sbom_root"
+          done
+          for binary in ssh3 ssh3-server ssh3-cmxsafe-cert; do
+            [[ "$(find "$sbom_root" -type f -name "$binary" | wc -l)" -eq 2 ]]
+          done
+
+      - name: Generate SPDX SBOM from unpacked binaries
+        uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843 # v0.24.3
+        env:
+          SYFT_FILE_METADATA_SELECTION: all
+        with:
+          path: ${{ runner.temp }}/cmxsafe-sbom-root
+          format: spdx-json
+          output-file: ./dist/ssh3-cmxsafe.spdx.json
+          upload-artifact: false
+
+      - name: Validate SBOM contents
+        shell: bash
+        run: |
+          packages="$(jq '.packages // [] | length' dist/ssh3-cmxsafe.spdx.json)"
+          files="$(jq '.files // [] | length' dist/ssh3-cmxsafe.spdx.json)"
+          if (( packages == 0 || files == 0 )); then
+            printf 'SBOM is empty: packages=%s files=%s\n' "$packages" "$files" >&2
+            exit 1
+          fi
+          printf 'SBOM contains %s packages and %s files\n' "$packages" "$files"
 
   cross-build:
     name: Build Linux ${{ matrix.goarch }}

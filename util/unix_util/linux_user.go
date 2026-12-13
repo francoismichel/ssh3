@@ -46,7 +46,7 @@ func Getspnam(name string) (*ShadowEntry, error) {
 
 	_, err := C.getspnam_r(cname, cspwd, buf, 1024, &cspwd)
 
-	if unsafe.Pointer(cspwd) == unsafe.Pointer(uintptr(0)) {
+	if cspwd == nil {
 		if err == nil {
 			err = util.UserNotFound{Username: name}
 		}
@@ -149,7 +149,7 @@ func getpwnam(name string) (*User, error) {
 		return nil, syscall.Errno(ret)
 	}
 
-	if unsafe.Pointer(cpasswd) == unsafe.Pointer(uintptr(0)) {
+	if cpasswd == nil {
 		if err == nil {
 			err = util.UserNotFound{Username: name}
 		}

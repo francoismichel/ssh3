@@ -37,13 +37,15 @@ mkdir -p "$output_dir"
 output_dir="$(cd "$output_dir" && pwd)"
 work_dir="$(mktemp -d -t ssh3-cmxsafe-release.XXXXXXXX)"
 trap 'rm -rf -- "$work_dir"' EXIT
+stage_dir="$work_dir/stage"
+publish_dir="$work_dir/publish"
+mkdir -p "$stage_dir" "$publish_dir"
 
 source_date_epoch="$(git -C "$repo_root" show -s --format=%ct "$source_commit")"
 export SOURCE_DATE_EPOCH="$source_date_epoch"
 
-artifacts_json='[]'
 for arch in amd64 arm64; do
-    stage="$work_dir/ssh3-cmxsafe_${version}_linux_${arch}"
+    stage="$stage_dir/ssh3-cmxsafe_${version}_linux_${arch}"
     mkdir -p "$stage"
 
     (
@@ -62,11 +64,15 @@ for arch in amd64 arm64; do
     install -m 0644 "$repo_root/README.md" "$stage/README.md"
     install -m 0644 "$repo_root/LICENSE" "$stage/LICENSE"
     install -m 0644 "$repo_root/NOTICE.cmxsafe" "$stage/NOTICE.cmxsafe"
+done
 
+artifacts_json='[]'
+for arch in amd64 arm64; do
+    stage="$stage_dir/ssh3-cmxsafe_${version}_linux_${arch}"
     artifact_name="ssh3-cmxsafe_${version}_linux_${arch}.tar.gz"
     tar --sort=name --mtime="@$source_date_epoch" --owner=0 --group=0 --numeric-owner \
-        -C "$work_dir" -cf - "$(basename "$stage")" | gzip -n > "$output_dir/$artifact_name"
-    artifact_sha256="$(sha256sum "$output_dir/$artifact_name" | awk '{print $1}')"
+        -C "$stage_dir" -cf - "$(basename "$stage")" | gzip -n > "$publish_dir/$artifact_name"
+    artifact_sha256="$(sha256sum "$publish_dir/$artifact_name" | awk '{print $1}')"
     artifacts_json="$(jq -c \
         --arg name "$artifact_name" \
         --arg arch "$arch" \
@@ -124,9 +130,16 @@ jq -n \
         ]
       }],
       artifacts: $artifacts
-    }' > "$output_dir/cmxsafe-component.json"
+    }' > "$publish_dir/cmxsafe-component.json"
 
 (
-    cd "$output_dir"
+    cd "$publish_dir"
     sha256sum ./*.tar.gz cmxsafe-component.json > SHA256SUMS
 )
+
+# Keep the repository untouched until every architecture and release metadata
+# has been built. In particular, an in-repository output directory must not
+# make later binaries report vcs.modified=true.
+for artifact in "$publish_dir"/*; do
+    install -m 0644 "$artifact" "$output_dir/$(basename "$artifact")"
+done
