@@ -77,6 +77,12 @@ conversation. It never falls back to joining every interface. These
 exceptions do not make a multicast address a canonical identity or relax the
 UID ownership check on returned descriptors.
 
+Library integrations must give `client.Dial` exclusive ownership of the QUIC
+connection. This fork supports one SSH3 conversation per client QUIC
+connection; `Client.Close` closes both the conversation and that transport so
+the gateway can revoke conversation-scoped listeners immediately. Callers must
+not reuse the same `quic.Conn` for another conversation.
+
 Verification for this fork:
 
 ```bash

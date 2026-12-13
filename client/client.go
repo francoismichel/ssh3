@@ -612,6 +612,9 @@ func (d *reverseDispatcher) dispatch(channel ssh3.Channel) {
 	}
 }
 
+// Dial takes ownership of qconn. The current protocol supports exactly one
+// SSH3 conversation per client QUIC connection, and Client.Close closes both
+// that conversation and the transport. Callers must not reuse qconn elsewhere.
 func Dial(ctx context.Context, config *client_config.Config, qconn *quic.Conn,
 	roundTripper *http3.Transport,
 	sshAgent agent.ExtendedAgent) (*Client, error) {

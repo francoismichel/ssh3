@@ -319,12 +319,16 @@ func (c *Conversation) receiveDatagrams() {
 		if err == nil {
 			continue
 		}
+		if errors.Is(err, errPendingDatagramDropped) {
+			log.Debug().Err(err).Msg("drop bounded pending SSH3 datagram")
+			continue
+		}
 		switch e := err.(type) {
 		case util.ChannelNotFound:
 			// AddDatagram already queued this datagram for the
 			// channel-opening race. Keep the conversation-level receiver
 			// alive so later datagrams aren't lost after registration.
-			log.Warn().Msgf("could not find channel %d, queue datagram in the meantime", e.ChannelID)
+			log.Debug().Msgf("could not find channel %d, queue datagram in the meantime", e.ChannelID)
 		default:
 			log.Error().Msgf("could not add datagram to conv id %d: %s", c.controlStream.StreamID(), err)
 			return
@@ -573,14 +577,12 @@ func (c *Conversation) AddDatagram(ctx context.Context, datagram []byte) error {
 	if err != nil {
 		return err
 	}
-	channel, ok := c.channelsManager.getChannel(channelID)
-	if !ok {
-		dgramQueue := util.NewDatagramsQueue(10)
-		dgramQueue.Add(datagram[buf.Size()-int64(buf.Len()):])
-		c.channelsManager.addDanglingDatagramsQueue(channelID, dgramQueue)
-		return util.ChannelNotFound{ChannelID: channelID}
+	payload := datagram[buf.Size()-int64(buf.Len()):]
+	channel, err := c.channelsManager.channelOrQueueDatagram(channelID, payload)
+	if err != nil {
+		return err
 	}
-	return channel.waitAddDatagram(ctx, datagram[buf.Size()-int64(buf.Len()):])
+	return channel.waitAddDatagram(ctx, payload)
 }
 
 func (c *Conversation) Close() {
@@ -589,6 +591,9 @@ func (c *Conversation) Close() {
 		// listeners blocked in Accept) are released without waiting for the
 		// control stream close to complete.
 		c.cancelContext(nil)
+		if c.channelsManager != nil {
+			c.channelsManager.close()
+		}
 		if c.controlStream != nil {
 			_ = c.controlStream.Close()
 		}

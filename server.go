@@ -232,9 +232,13 @@ func (s *Server) GetHTTPHandlerFunc(ctx context.Context) AuthenticatedHandlerFun
 						continue
 					}
 					if err = newConv.AddDatagram(newConv.Context(), dgram[buf.Size()-int64(buf.Len()):]); err != nil {
+						if errors.Is(err, errPendingDatagramDropped) {
+							log.Debug().Err(err).Msg("drop bounded pending SSH3 datagram")
+							continue
+						}
 						switch e := err.(type) {
 						case util.ChannelNotFound:
-							log.Warn().Msgf("could not find channel %d, queue datagram in the meantime", e.ChannelID)
+							log.Debug().Msgf("could not find channel %d, queue datagram in the meantime", e.ChannelID)
 						default:
 							log.Error().Msgf("could not add datagram to conv id %d: %s", newConv.controlStream.StreamID(), err)
 							return
