@@ -18,6 +18,16 @@ type pendingDatagramTestStream struct {
 	closed    chan struct{}
 }
 
+type notifyingChannelCloseListener struct {
+	delegate channelCloseListener
+	closed   chan struct{}
+}
+
+func (listener *notifyingChannelCloseListener) onChannelClose(channel Channel) {
+	listener.delegate.onChannelClose(channel)
+	close(listener.closed)
+}
+
 type pendingDatagramPipeReader struct {
 	*io.PipeReader
 }
@@ -429,11 +439,12 @@ func TestConversationCloseCancelsAndClosesLiveChannels(t *testing.T) {
 
 func TestDatagramChannelPeerFINClosesAndDeregistersChannel(t *testing.T) {
 	manager := newChannelsManager()
+	closeListener := &notifyingChannelCloseListener{delegate: manager, closed: make(chan struct{})}
 	pipeReader, pipeWriter := io.Pipe()
 	send := newPendingDatagramTestStream()
 	channel := NewChannel(
 		1, ConversationID{}, 53, "cmxsafe-direct-udp-v1", 4096,
-		&pendingDatagramPipeReader{PipeReader: pipeReader}, send, nil, manager,
+		&pendingDatagramPipeReader{PipeReader: pipeReader}, send, nil, closeListener,
 		false, true, true, 1, nil,
 	)
 	manager.addChannel(channel)
@@ -446,6 +457,11 @@ func TestDatagramChannelPeerFINClosesAndDeregistersChannel(t *testing.T) {
 	case <-send.closed:
 	case <-time.After(time.Second):
 		t.Fatal("datagram channel remained open after peer FIN")
+	}
+	select {
+	case <-closeListener.closed:
+	case <-time.After(time.Second):
+		t.Fatal("datagram channel close listener did not complete after peer FIN")
 	}
 	manager.lock.Lock()
 	_, retained := manager.channels[channel.ChannelID()]
