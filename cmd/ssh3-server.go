@@ -671,10 +671,14 @@ func handleUDPForwardingChannel(ctx context.Context, user *unix_util.User, conv 
 	if !conv.AuthorizationPolicy().CanOpen(channel.RemoteAddr.IP, channel.RemoteAddr.Port) {
 		return fmt.Errorf("UDP forwarding to %s denied by authenticated identity policy", channel.RemoteAddr)
 	}
+	var directionReservation *ssh3.MulticastDirectionReservation
 	if channel.RemoteAddr.IP.IsMulticast() {
-		if err := conv.RegisterMulticastDirection(channel.RemoteAddr, ssh3.MulticastPublish); err != nil {
+		var err error
+		directionReservation, err = conv.ReserveMulticastDirection(channel.RemoteAddr, ssh3.MulticastPublish)
+		if err != nil {
 			return err
 		}
+		defer directionReservation.Rollback()
 	}
 	if user.Uid > uint64(^uint32(0)) {
 		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
@@ -682,6 +686,12 @@ func handleUDPForwardingChannel(ctx context.Context, user *unix_util.User, conv 
 	conn, err := dialIdentityUDP(uint32(user.Uid), channel.SourcePort, channel.RemoteAddr)
 	if err != nil {
 		return err
+	}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			conn.Close()
+			return fmt.Errorf("commit multicast publish direction for %s: %w", channel.RemoteAddr, err)
+		}
 	}
 	forwardUDPInBackground(ctx, channel, conn)
 	return nil
@@ -1131,13 +1141,16 @@ func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
 	}
 	var multicastReservation string
+	var directionReservation *ssh3.MulticastDirectionReservation
 	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
-		if err := conv.RegisterMulticastDirection(ch.LocalAddr, ssh3.MulticastSubscribe); err != nil {
+		var err error
+		directionReservation, err = conv.ReserveMulticastDirection(ch.LocalAddr, ssh3.MulticastSubscribe)
+		if err != nil {
 			_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
 			ch.Close()
 			return err
 		}
-		var err error
+		defer directionReservation.Rollback()
 		multicastReservation, err = multicastListeners.reserve(ch.LocalAddr)
 		if err != nil {
 			_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
@@ -1172,6 +1185,13 @@ func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 		conn.Close()
 		ch.Close()
 		return ackErr
+	}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			conn.Close()
+			ch.Close()
+			return fmt.Errorf("commit multicast subscribe direction for %s: %w", ch.LocalAddr, err)
+		}
 	}
 	go func() {
 		defer multicastListeners.release(multicastReservation)

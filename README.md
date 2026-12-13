@@ -84,10 +84,12 @@ direction is allowed, but attempting both directions for the same tuple fails
 closed on both the client and gateway. This prevents a locally delivered
 subscription datagram from being captured and published back into the group.
 Switching direction requires a new conversation (the control-plane mode change
-already requires a restart). A conversation may own at most 64 distinct
-multicast reverse listeners; duplicate listeners are rejected. Each UDP
-listener keeps at most 256 source channels and expires an idle source after two
-minutes when new capacity is needed.
+already requires a restart). A conversation may latch or reserve at most 256
+distinct multicast tuples and may own at most 64 distinct multicast reverse
+listeners; duplicate listeners are rejected. Failed setup attempts roll back
+their direction reservation. Each UDP listener keeps at most 256 source
+channels and expires an idle source after two minutes when new capacity is
+needed.
 
 Library integrations must give `client.Dial` exclusive ownership of the QUIC
 connection. This fork supports one SSH3 conversation per client QUIC

@@ -1495,6 +1495,7 @@ func (c *Client) ReverseUDPWithInterface(ctx context.Context, clientTargetAddr *
 	if clientTargetAddr == nil || serverBindAddr == nil {
 		return serverBindAddr, errors.New("reverse UDP requires client target and server bind addresses")
 	}
+	var directionReservation *ssh3.MulticastDirectionReservation
 	if clientTargetAddr.IP.IsMulticast() {
 		if clientTargetAddr.IP.To4() != nil {
 			return serverBindAddr, errors.New("CMXsafe reverse multicast target must use IPv6")
@@ -1505,9 +1506,12 @@ func (c *Client) ReverseUDPWithInterface(ctx context.Context, clientTargetAddr *
 		if _, err := resolveMulticastInterface(multicastInterface); err != nil {
 			return serverBindAddr, err
 		}
-		if err := c.Conversation.RegisterMulticastDirection(clientTargetAddr, ssh3.MulticastSubscribe); err != nil {
+		var err error
+		directionReservation, err = c.Conversation.ReserveMulticastDirection(clientTargetAddr, ssh3.MulticastSubscribe)
+		if err != nil {
 			return serverBindAddr, err
 		}
+		defer directionReservation.Rollback()
 	}
 
 	forwardingChannel, err := c.RequestUDPReverseChannel(30000, 10, serverBindAddr, clientTargetAddr)
@@ -1525,6 +1529,12 @@ func (c *Client) ReverseUDPWithInterface(ctx context.Context, clientTargetAddr *
 		log.Warn().Msgf("server did not acknowledge reverse UDP setup for %s within timeout; assuming legacy server (forwarding may silently fail)", serverBindAddr)
 	} else if ok {
 		log.Debug().Msgf("server acknowledged reverse UDP setup on %s", serverBindAddr)
+	}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			forwardingChannel.Close()
+			return serverBindAddr, fmt.Errorf("commit reverse UDP multicast direction for %s: %w", clientTargetAddr, err)
+		}
 	}
 
 	c.registerReverseUDP(ctx, serverBindAddr, clientTargetAddr, multicastInterface)

@@ -64,16 +64,25 @@ func (c *Conversation) AuthorizationPolicy() AuthorizationPolicy {
 	return c.authorizationPolicy
 }
 
-func (c *Conversation) RegisterMulticastDirection(group *net.UDPAddr, direction MulticastDirection) error {
+func (c *Conversation) ReserveMulticastDirection(group *net.UDPAddr, direction MulticastDirection) (*MulticastDirectionReservation, error) {
 	c.multicastDirectionsMu.Lock()
 	defer c.multicastDirectionsMu.Unlock()
 	if c.multicastDirectionsClosed {
-		return ErrMulticastDirectionClosed
+		return nil, ErrMulticastDirectionClosed
 	}
 	if c.multicastDirections == nil {
 		c.multicastDirections = NewMulticastDirectionRegistry()
 	}
-	return c.multicastDirections.Register(group, direction)
+	return c.multicastDirections.Reserve(group, direction)
+}
+
+func (c *Conversation) RegisterMulticastDirection(group *net.UDPAddr, direction MulticastDirection) error {
+	reservation, err := c.ReserveMulticastDirection(group, direction)
+	if err != nil {
+		return err
+	}
+	defer reservation.Rollback()
+	return reservation.Commit()
 }
 
 func GenerateConversationID(tls *tls.ConnectionState) (convID ConversationID, err error) {
