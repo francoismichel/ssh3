@@ -783,7 +783,13 @@ func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 	if user.Uid > uint64(^uint32(0)) {
 		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
 	}
-	conn, err := bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
+	var conn *net.UDPConn
+	var err error
+	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
+		conn, err = bindIdentityUDPMulticast(uint32(user.Uid), ch.LocalAddr)
+	} else {
+		conn, err = bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
+	}
 	if err != nil {
 		log.Error().Msgf("could not listen on UDP %s: %s", ch.LocalAddr, err)
 		_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, fmt.Sprintf("listen udp %s: %s", ch.LocalAddr, err))

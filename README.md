@@ -45,7 +45,9 @@ Runtime dependencies:
 
 - `ssh3-uid-helper` protocol v2 at `/run/ssh3-helper/helper.sock`. The v2 request
   assigns bytes 22..23 of the v1 reserved field to the observed source port;
-  UID remains the only supplied identity and the daemon derives source IPv6.
+  operations 6/7 explicitly connect to or join an IPv6 multicast group while
+  preserving the same 40-byte request. UID remains the only supplied identity
+  and the daemon derives source IPv6.
   The client was derived from Younes Douici's original
   [`ssh3-uid-helper`](https://github.com/YounesD75/ssh3-uid-helper) work, with
   permission from the rights holder, and carries Apache-2.0 attribution.
@@ -56,8 +58,15 @@ Runtime dependencies:
   provided process ownership text.
 
 The gateway and endpoint must have the canonical IPv6 addresses configured as
-specified by CMXsafe. IPv4, loopback, multicast, link-local, zero/privileged
-mirror ports, unknown protocol versions, and missing helpers are rejected.
+specified by CMXsafe. IPv4, loopback, link-local, zero/privileged mirror ports,
+unknown protocol versions, and missing helpers are rejected. Multicast is
+available only through the explicit protocol-v2 UDP operations: a permitted
+forward may connect from the authenticated endpoint's canonical IPv6 to an
+unscoped IPv6 multicast group, and a permitted reverse forward may obtain a
+reusable `[::]:port` socket joined to that group. Each authorized session owns
+one such socket; the kernel performs fanout to sockets joined to the same
+group/port. These exceptions do not make a multicast address a canonical
+identity or relax the UID ownership check on returned descriptors.
 
 Verification for this fork:
 

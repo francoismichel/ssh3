@@ -52,3 +52,26 @@ func TestUninitializedAuthorizationPolicyFailsClosed(t *testing.T) {
 		t.Fatal("uninitialized policy must fail closed")
 	}
 }
+
+func TestAuthorizationPolicyMatchesMulticastGroupExactly(t *testing.T) {
+	group := net.ParseIP("ff3e:40:2001:db8::1234")
+	allowed, err := ParseForwardingPermission("[ff3e:40:2001:db8::1234]:10201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := AuthorizationPolicy{
+		Initialized:  true,
+		PermitOpen:   []ForwardingPermission{allowed},
+		PermitListen: []ForwardingPermission{allowed},
+	}
+	if !policy.CanOpen(group, 10201) || !policy.CanListen(group, 10201) {
+		t.Fatal("exact multicast group and port should be allowed")
+	}
+	if policy.CanOpen(group, 10202) || policy.CanListen(net.ParseIP("ff3e:40:2001:db8::5678"), 10201) {
+		t.Fatal("different multicast group or port was allowed")
+	}
+	policy.NoPortForwarding = true
+	if policy.CanOpen(group, 10201) || policy.CanListen(group, 10201) {
+		t.Fatal("no-port-forwarding must override multicast permissions")
+	}
+}
