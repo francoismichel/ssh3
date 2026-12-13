@@ -106,13 +106,21 @@ jq -n \
         "cmxsafe-authorized-identity-restrictions-v1",
         "cmxsafe-session-bound-pubkey-auth-v1",
         "cmxsafe-uid-helper-protocol-v2",
+        "ipv6-multicast-kernel-fanout-v1",
         "tcp-forwarding",
         "udp-forwarding"
       ],
       runtime_dependencies: [{
         component: "ssh3-uid-helper",
         protocol_version: 2,
-        required_for: ["identity-scoped-tcp-udp-forwarding"]
+        required_capabilities: [
+          "ipv6-multicast-connect-join-v1",
+          "ipv6-multicast-pinned-interface-v1"
+        ],
+        required_for: [
+          "identity-scoped-tcp-udp-forwarding",
+          "authorized-ipv6-multicast-kernel-fanout"
+        ]
       }],
       artifacts: $artifacts
     }' > "$output_dir/cmxsafe-component.json"

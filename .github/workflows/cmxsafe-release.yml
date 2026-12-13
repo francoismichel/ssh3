@@ -61,6 +61,7 @@ jobs:
             version="$VALIDATION_VERSION"
           fi
           ./scripts/build_cmxsafe_release.sh "$version" "$GITHUB_SHA" dist
+          ./tests/test-release-contract.sh dist
 
       - name: Generate SPDX SBOM
         uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843 # v0.24.3

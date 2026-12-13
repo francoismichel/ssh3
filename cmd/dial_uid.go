@@ -135,13 +135,18 @@ func validateHelperMulticastIPv6(ip net.IP) (net.IP, error) {
 	if !ip.IsMulticast() {
 		return nil, errors.New("CMXsafe multicast helper requires a multicast group")
 	}
-	// Interface-local and link-local groups require an interface scope. The
-	// helper wire format deliberately carries no caller-controlled scope, so
-	// they must remain unavailable rather than being joined ambiguously.
-	if scope := ipv6[1] & 0x0f; scope < 3 {
-		return nil, errors.New("CMXsafe multicast helper rejects interface-local and link-local groups")
+	// Keep the dataplane to the scopes assigned by RFC 4291. In particular,
+	// interface-local/link-local groups need caller-controlled zone data (which
+	// the helper protocol deliberately does not carry), while the remaining
+	// unassigned/reserved scope values must fail closed rather than acquire
+	// meaning after a future standards change.
+	scope := ipv6[1] & 0x0f
+	switch scope {
+	case 3, 4, 5, 8, 14: // realm, admin, site, organization, global
+		return ipv6, nil
+	default:
+		return nil, fmt.Errorf("CMXsafe multicast helper rejects IPv6 multicast scope %d", scope)
 	}
-	return ipv6, nil
 }
 
 func buildHelperRequest(uid uint32, network string, sourcePort uint16, destination *net.UDPAddr) ([]byte, uint64, int, error) {

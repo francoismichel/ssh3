@@ -127,3 +127,47 @@ func TestHelperV2MulticastJoinRejectsUnsafeGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestHelperMulticastIPv6AcceptsOnlyAssignedNonLocalScopes(t *testing.T) {
+	for _, scope := range []byte{3, 4, 5, 8, 14} {
+		group := net.IP{0xff, 0x30 | scope, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 1}
+		if _, err := validateHelperMulticastIPv6(group); err != nil {
+			t.Errorf("assigned scope %d rejected: %v", scope, err)
+		}
+	}
+	for _, scope := range []byte{0, 1, 2, 6, 7, 9, 10, 11, 12, 13, 15} {
+		group := net.IP{0xff, 0x30 | scope, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 1}
+		if _, err := validateHelperMulticastIPv6(group); err == nil {
+			t.Errorf("reserved/local scope %d accepted", scope)
+		}
+	}
+}
+
+func TestHelperV2AcceptsRFC3306SiteLocalGroupWithRFC3307DynamicID(t *testing.T) {
+	// ff35:0040:<64-bit unicast prefix>:<32-bit group ID>
+	//
+	// 0x3 is the RFC 3306 unicast-prefix-based flag, scope 5 is site-local,
+	// the prefix length is 64 and RFC 3307 allocates dynamic IDs from the
+	// half of the 32-bit space whose high-order bit is one.
+	group := net.ParseIP("ff35:0040:fd00:0200:0000:0001:8000:0001")
+	if group == nil {
+		t.Fatal("could not parse RFC 3306 test group")
+	}
+	request, _, _, err := buildHelperMulticastJoinRequest(1008, &net.UDPAddr{IP: group, Port: 10202})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := net.IP(request[24:40])
+	if !encoded.Equal(group) {
+		t.Fatalf("encoded group = %s, want %s", encoded, group)
+	}
+	if got := encoded[1] & 0x0f; got != 5 {
+		t.Fatalf("scope = %d, want site-local (5)", got)
+	}
+	if got := encoded[3]; got != 64 {
+		t.Fatalf("prefix length = %d, want 64", got)
+	}
+	if encoded[12]&0x80 == 0 {
+		t.Fatal("RFC 3307 dynamic group ID does not have its high-order bit set")
+	}
+}

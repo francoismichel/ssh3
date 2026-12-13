@@ -773,6 +773,216 @@ func handleTCPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 	return nil
 }
 
+const maxUDPReverseSources = 256
+
+var (
+	errUDPReverseSourceLimit       = errors.New("reverse UDP source limit reached")
+	errUDPReverseForwardingsClosed = errors.New("reverse UDP forwarding set is closed")
+)
+
+type reverseUDPPacketConn interface {
+	ReadFromUDP([]byte) (int, *net.UDPAddr, error)
+	WriteToUDP([]byte, *net.UDPAddr) (int, error)
+	Close() error
+}
+
+type reverseUDPDatagramChannel interface {
+	ReceiveDatagram(context.Context) ([]byte, error)
+	SendDatagram([]byte) error
+	Close()
+}
+
+type reverseUDPForwarding struct {
+	channel   reverseUDPDatagramChannel
+	closeOnce sync.Once
+}
+
+func (forwarding *reverseUDPForwarding) close() {
+	forwarding.closeOnce.Do(forwarding.channel.Close)
+}
+
+// reverseUDPForwardingSet bounds all peer-specific channels owned by one
+// reverse listener. A peer can disappear concurrently with the read loop, so
+// removals are conditional on the exact forwarding instance.
+type reverseUDPForwardingSet struct {
+	mu       sync.Mutex
+	max      int
+	closed   bool
+	bySource map[string]*reverseUDPForwarding
+}
+
+func newReverseUDPForwardingSet(max int) *reverseUDPForwardingSet {
+	return &reverseUDPForwardingSet{
+		max:      max,
+		bySource: make(map[string]*reverseUDPForwarding),
+	}
+}
+
+func (set *reverseUDPForwardingSet) get(source string) (*reverseUDPForwarding, bool) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	return forwarding, ok
+}
+
+func (set *reverseUDPForwardingSet) hasCapacity() error {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return errUDPReverseForwardingsClosed
+	}
+	if len(set.bySource) >= set.max {
+		return errUDPReverseSourceLimit
+	}
+	return nil
+}
+
+func (set *reverseUDPForwardingSet) add(source string, channel reverseUDPDatagramChannel) (*reverseUDPForwarding, error) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return nil, errUDPReverseForwardingsClosed
+	}
+	if forwarding, ok := set.bySource[source]; ok {
+		return forwarding, nil
+	}
+	if len(set.bySource) >= set.max {
+		return nil, errUDPReverseSourceLimit
+	}
+	forwarding := &reverseUDPForwarding{channel: channel}
+	set.bySource[source] = forwarding
+	return forwarding, nil
+}
+
+func (set *reverseUDPForwardingSet) remove(source string, expected *reverseUDPForwarding) {
+	set.mu.Lock()
+	forwarding, ok := set.bySource[source]
+	if ok && forwarding == expected {
+		delete(set.bySource, source)
+	} else {
+		forwarding = nil
+	}
+	set.mu.Unlock()
+	if forwarding != nil {
+		forwarding.close()
+	}
+}
+
+func (set *reverseUDPForwardingSet) closeAll() {
+	set.mu.Lock()
+	set.closed = true
+	forwardings := make([]*reverseUDPForwarding, 0, len(set.bySource))
+	for source, forwarding := range set.bySource {
+		forwardings = append(forwardings, forwarding)
+		delete(set.bySource, source)
+	}
+	set.mu.Unlock()
+	for _, forwarding := range forwardings {
+		forwarding.close()
+	}
+}
+
+// serveUDPReverseListener owns conn, every peer-specific SSH3 channel and all
+// of their goroutines for exactly the lifetime of ctx (or until the socket
+// fails). This is especially important for multicast joins: closing conn is
+// what removes the kernel membership when an authenticated session ends.
+func serveUDPReverseListener(
+	ctx context.Context,
+	localAddr *net.UDPAddr,
+	conn reverseUDPPacketConn,
+	openChannel func(*net.UDPAddr) (reverseUDPDatagramChannel, error),
+) {
+	runCtx, cancel := context.WithCancel(ctx)
+	forwardings := newReverseUDPForwardingSet(maxUDPReverseSources)
+	var goroutines sync.WaitGroup
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() { _ = conn.Close() })
+	}
+	stopContextClose := context.AfterFunc(runCtx, closeConn)
+	defer func() {
+		cancel()
+		stopContextClose()
+		closeConn()
+		forwardings.closeAll()
+		goroutines.Wait()
+	}()
+
+	buf := make([]byte, 1500)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Error().Msgf("could not read on reverse UDP socket %s: %s", localAddr, err)
+			}
+			return
+		}
+		if addr.IP.To4() != nil || addr.IP.To16() == nil || addr.Port == 0 {
+			log.Error().Msgf("CMXsafe reverse UDP requires an observed IPv6 peer tuple, got %v", addr)
+			continue
+		}
+
+		// Do not retain memory owned by the net package beyond this iteration.
+		peer := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+		source := peer.String()
+		forwarding, ok := forwardings.get(source)
+		if !ok {
+			if err := forwardings.hasCapacity(); err != nil {
+				if errors.Is(err, errUDPReverseSourceLimit) {
+					log.Warn().Int("max_sources", maxUDPReverseSources).
+						Msgf("dropping datagram from new reverse UDP source %s", source)
+					continue
+				}
+				return
+			}
+
+			channel, err := openChannel(peer)
+			if err != nil {
+				log.Error().Msgf("could not open new UDP reverse forwarding channel: %s", err)
+				return
+			}
+			forwarding, err = forwardings.add(source, channel)
+			if err != nil {
+				channel.Close()
+				if errors.Is(err, errUDPReverseSourceLimit) {
+					continue
+				}
+				return
+			}
+
+			goroutines.Add(1)
+			go func(source string, peer *net.UDPAddr, forwarding *reverseUDPForwarding) {
+				defer goroutines.Done()
+				defer forwardings.remove(source, forwarding)
+				for {
+					dgram, err := forwarding.channel.ReceiveDatagram(runCtx)
+					if err != nil {
+						if runCtx.Err() == nil {
+							log.Error().Msgf("could not receive datagram on reverse UDP channel: %s", err)
+						}
+						return
+					}
+					if _, err := conn.WriteToUDP(dgram, peer); err != nil {
+						if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+							log.Error().Msgf("could not write datagram on reverse UDP socket: %s", err)
+						}
+						return
+					}
+				}
+			}(source, peer, forwarding)
+		}
+
+		if err := forwarding.channel.SendDatagram(buf[:n]); err != nil {
+			if dropOversizedDatagram(err) {
+				continue
+			}
+			forwardings.remove(source, forwarding)
+			log.Error().Msgf("could not send reverse UDP datagram: %s", err)
+			return
+		}
+	}
+}
+
 func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, ch *ssh3.UDPReverseForwardingChannelImpl) error {
 	if !conv.AuthorizationPolicy().CanListen(ch.LocalAddr.IP, ch.LocalAddr.Port) {
 		err := fmt.Errorf("reverse UDP listener %s denied by authenticated identity policy", ch.LocalAddr)
@@ -805,53 +1015,9 @@ func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 		ch.Close()
 		return ackErr
 	}
-	forwardings := make(map[string]ssh3.Channel)
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, addr, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				log.Error().Msgf("could not read on UDP socket: %s", err)
-				return
-			}
-			channel, ok := forwardings[addr.String()]
-			if !ok {
-				if addr.IP.To4() != nil || addr.IP.To16() == nil || addr.Port == 0 {
-					log.Error().Msgf("CMXsafe reverse UDP requires an observed IPv6 peer tuple, got %v", addr)
-					continue
-				}
-				channel, err = conv.OpenUDPReverseForwardingChannel(30000, 10, ch.LocalAddr, addr)
-				if err != nil {
-					log.Error().Msgf("could not open new UDP reverse forwarding channel: %s", err)
-					return
-				}
-				forwardings[addr.String()] = channel
-				go func() {
-					for {
-						dgram, err := channel.ReceiveDatagram(ctx)
-						if err != nil {
-							log.Error().Msgf("could not receive datagram on channel: %s", err)
-							return
-						}
-						_, err = conn.WriteToUDP(dgram, addr)
-						if err != nil {
-							log.Error().Msgf("could not write datagram on socket: %s", err)
-							return
-						}
-					}
-				}()
-			}
-
-			err = channel.SendDatagram(buf[:n])
-			if err != nil {
-				if dropOversizedDatagram(err) {
-					continue
-				}
-				log.Error().Msgf("could not send datagram: %s", err)
-				return
-			}
-		}
-	}()
+	go serveUDPReverseListener(ctx, ch.LocalAddr, conn, func(addr *net.UDPAddr) (reverseUDPDatagramChannel, error) {
+		return conv.OpenUDPReverseForwardingChannel(30000, 10, ch.LocalAddr, addr)
+	})
 	return nil
 }
 
