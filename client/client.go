@@ -409,6 +409,7 @@ func forwardReverseUDPInBackground(ctx context.Context, channel ssh3.Channel, co
 type Client struct {
 	qconn *quic.Conn
 	*ssh3.Conversation
+	transportCloseOnce sync.Once
 
 	// reverseDispatcher centralises the handling of all server-initiated
 	// channels (open-request-reverse-{tcp,udp} and agent-connection)
@@ -421,6 +422,25 @@ type Client struct {
 	// header (see Conversation.OpenTCPReverseForwardingChannel and the
 	// UDP variant) makes the wiring deterministic.
 	reverseDispatcher *reverseDispatcher
+}
+
+// Close ends both the SSH3 conversation and its client-owned QUIC transport.
+// Closing only the CONNECT stream is insufficient immediately before process
+// exit: its FIN can still be queued in the QUIC sender. CloseWithError waits
+// for the connection shutdown path, so the server observes disconnect and
+// releases conversation-scoped reverse listeners without an idle-timeout lag.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	if c.Conversation != nil {
+		c.Conversation.Close()
+	}
+	c.transportCloseOnce.Do(func() {
+		if c.qconn != nil {
+			_ = c.qconn.CloseWithError(0, "client closed")
+		}
+	})
 }
 
 // reverseDispatcher routes server-initiated data channels to the right

@@ -248,32 +248,7 @@ func (c *Conversation) EstablishClientConversation(req *http.Request, rawClient 
 		c.streamCreator = qconn
 		c.messageSender = c.controlStream
 		c.context, c.cancelContext = context.WithCancelCause(qconn.Context())
-		go func() {
-			for {
-				dgram, err := c.controlStream.ReceiveDatagram(c.Context())
-				if err != nil {
-					if err != context.Canceled {
-						log.Error().Msgf("could not receive message from conn: %s", err)
-					}
-					return
-				}
-				buf := &util.BytesReadCloser{Reader: bytes.NewReader(dgram)}
-				convID, err := util.ReadVarInt(buf)
-				if err != nil {
-					log.Error().Msgf("could not read conv id from datagram on conv %d: %s", c.controlStream.StreamID(), err)
-					return
-				}
-				if convID == uint64(c.controlStream.StreamID()) {
-					err = c.AddDatagram(c.Context(), dgram[buf.Size()-int64(buf.Len()):])
-					if err != nil {
-						log.Error().Msgf("could not add datagram to conv id %d: %s", c.controlStream.StreamID(), err)
-						return
-					}
-				} else {
-					log.Error().Msgf("discarding datagram with invalid conv id %d", convID)
-				}
-			}
-		}()
+		go c.receiveDatagrams()
 		go func() {
 			for {
 				stream, err := qconn.AcceptStream(c.Context())
@@ -321,6 +296,42 @@ func (c *Conversation) EstablishClientConversation(req *http.Request, rawClient 
 	}
 }
 
+func (c *Conversation) receiveDatagrams() {
+	for {
+		dgram, err := c.controlStream.ReceiveDatagram(c.Context())
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				log.Error().Msgf("could not receive message from conn: %s", err)
+			}
+			return
+		}
+		buf := &util.BytesReadCloser{Reader: bytes.NewReader(dgram)}
+		convID, err := util.ReadVarInt(buf)
+		if err != nil {
+			log.Error().Msgf("could not read conv id from datagram on conv %d: %s", c.controlStream.StreamID(), err)
+			return
+		}
+		if convID != uint64(c.controlStream.StreamID()) {
+			log.Error().Msgf("discarding datagram with invalid conv id %d", convID)
+			continue
+		}
+		err = c.AddDatagram(c.Context(), dgram[buf.Size()-int64(buf.Len()):])
+		if err == nil {
+			continue
+		}
+		switch e := err.(type) {
+		case util.ChannelNotFound:
+			// AddDatagram already queued this datagram for the
+			// channel-opening race. Keep the conversation-level receiver
+			// alive so later datagrams aren't lost after registration.
+			log.Warn().Msgf("could not find channel %d, queue datagram in the meantime", e.ChannelID)
+		default:
+			log.Error().Msgf("could not add datagram to conv id %d: %s", c.controlStream.StreamID(), err)
+			return
+		}
+	}
+}
+
 func NewServerConversation(ctx context.Context, controlStream conversationStream, qconn *quic.Conn, messageSender util.DatagramSender, maxPacketsize uint64, peerVersion Version) (*Conversation, error) {
 	tls := qconn.ConnectionState().TLS
 	convID, err := GenerateConversationID(&tls)
@@ -354,6 +365,50 @@ func NewServerConversation(ctx context.Context, controlStream conversationStream
 func (c *Conversation) AttachServerControlStream(stream *http3.Stream) {
 	c.controlStream = stream
 	c.messageSender = stream
+
+	// A forwarding-only SSH3 conversation has no session channel whose EOF can
+	// end the server-side handler.  The CONNECT control stream is therefore the
+	// authoritative lifetime signal for that conversation.  Conversation.Close
+	// on the client closes its write side, which makes this read observe EOF.
+	// Without this watcher, reverse listeners survived until the whole QUIC
+	// connection's idle timeout even after a clean client shutdown.
+	stopCancelRead := context.AfterFunc(c.context, func() {
+		stream.CancelRead(0)
+	})
+	go func() {
+		defer stopCancelRead()
+		monitorConversationControlStream(c.context, c.cancelContext, stream)
+	}()
+}
+
+var errUnexpectedConversationControlData = errors.New("unexpected data on SSH3 conversation control stream")
+
+// monitorConversationControlStream turns the peer's CONNECT-stream FIN into
+// conversation cancellation. SSH3 uses this stream for HTTP/3 datagrams, not
+// DATA frames, so receiving stream payload is a protocol error rather than an
+// alternate keepalive mechanism.
+func monitorConversationControlStream(ctx context.Context, cancel context.CancelCauseFunc, reader io.Reader) {
+	var buffer [1]byte
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		n, err := reader.Read(buffer[:])
+		if n > 0 {
+			cancel(errUnexpectedConversationControlData)
+			return
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
+				cancel(nil)
+			} else {
+				cancel(err)
+			}
+			return
+		}
+	}
 }
 
 type StreamByteReader struct {

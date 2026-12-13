@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -217,9 +218,9 @@ func (s *Server) GetHTTPHandlerFunc(ctx context.Context) AuthenticatedHandlerFun
 
 			go func() {
 				for {
-					dgram, err := newConv.controlStream.ReceiveDatagram(ctx)
+					dgram, err := newConv.controlStream.ReceiveDatagram(newConv.Context())
 					if err != nil {
-						if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
+						if !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 							log.Error().Msgf("could not receive message from conn: %s", err)
 						}
 						return
@@ -230,7 +231,7 @@ func (s *Server) GetHTTPHandlerFunc(ctx context.Context) AuthenticatedHandlerFun
 						log.Error().Msgf("discarding datagram with invalid conversation id %d", convID)
 						continue
 					}
-					if err = newConv.AddDatagram(ctx, dgram[buf.Size()-int64(buf.Len()):]); err != nil {
+					if err = newConv.AddDatagram(newConv.Context(), dgram[buf.Size()-int64(buf.Len()):]); err != nil {
 						switch e := err.(type) {
 						case util.ChannelNotFound:
 							log.Warn().Msgf("could not find channel %d, queue datagram in the meantime", e.ChannelID)
