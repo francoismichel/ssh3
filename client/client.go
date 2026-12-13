@@ -443,8 +443,9 @@ type reverseTCPHandler struct {
 }
 
 type reverseUDPHandler struct {
-	clientTarget *net.UDPAddr
-	ctx          context.Context
+	clientTarget       *net.UDPAddr
+	multicastInterface string
+	ctx                context.Context
 }
 
 func newReverseDispatcher() *reverseDispatcher {
@@ -468,11 +469,12 @@ func (c *Client) registerReverseTCP(ctx context.Context, bindAddr *net.TCPAddr, 
 	c.reverseDispatcher.mu.Unlock()
 }
 
-func (c *Client) registerReverseUDP(ctx context.Context, bindAddr *net.UDPAddr, clientTarget *net.UDPAddr) {
+func (c *Client) registerReverseUDP(ctx context.Context, bindAddr *net.UDPAddr, clientTarget *net.UDPAddr, multicastInterface string) {
 	c.reverseDispatcher.mu.Lock()
 	c.reverseDispatcher.udpHandlers[bindAddr.String()] = reverseUDPHandler{
-		clientTarget: clientTarget,
-		ctx:          ctx,
+		clientTarget:       clientTarget,
+		multicastInterface: multicastInterface,
+		ctx:                ctx,
 	}
 	c.reverseDispatcher.startLocked(c)
 	c.reverseDispatcher.mu.Unlock()
@@ -561,7 +563,7 @@ func (d *reverseDispatcher) dispatch(channel ssh3.Channel) {
 			channel.Close()
 			return
 		}
-		conn, release, err := dialMirrorUDP(channel, c.PeerAddr, h.clientTarget)
+		conn, release, err := dialMirrorUDPWithInterface(h.ctx, channel, c.PeerAddr, h.clientTarget, h.multicastInterface)
 		if err != nil {
 			log.Error().Msgf("reverse UDP: could not dial client target %s: %s", h.clientTarget, err)
 			channel.Close()
@@ -821,15 +823,76 @@ func ListenUDPReuse(ctx context.Context, network string, laddr *net.UDPAddr) (*n
 	return uc, nil
 }
 
-func disableMulticastAll(uc *net.UDPConn) error {
+func listenMulticastUDPReuseExact(udpAddr *net.UDPAddr) (*net.UDPConn, error) {
+	isV4 := udpAddr.IP.To4() != nil
+	family := unix.AF_INET6
+	if isV4 {
+		family = unix.AF_INET
+	}
+	fd, err := unix.Socket(family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	closeFD := true
+	defer func() {
+		if closeFD {
+			_ = unix.Close(fd)
+		}
+	}()
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		return nil, fmt.Errorf("SO_REUSEADDR: %w", err)
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		return nil, fmt.Errorf("SO_REUSEPORT: %w", err)
+	}
+	if isV4 {
+		address := &unix.SockaddrInet4{Port: udpAddr.Port}
+		copy(address.Addr[:], udpAddr.IP.To4())
+		if err := unix.Bind(fd, address); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1); err != nil {
+			return nil, err
+		}
+		address := &unix.SockaddrInet6{Port: udpAddr.Port}
+		copy(address.Addr[:], udpAddr.IP.To16())
+		if err := unix.Bind(fd, address); err != nil {
+			return nil, err
+		}
+	}
+	file := os.NewFile(uintptr(fd), "ssh3-multicast-udp")
+	if file == nil {
+		return nil, errors.New("wrap multicast UDP descriptor")
+	}
+	closeFD = false
+	packet, err := net.FilePacketConn(file)
+	_ = file.Close()
+	if err != nil {
+		return nil, err
+	}
+	conn, ok := packet.(*net.UDPConn)
+	if !ok {
+		packet.Close()
+		return nil, fmt.Errorf("multicast descriptor became %T", packet)
+	}
+	return conn, nil
+}
+
+func disableMulticastAll(uc *net.UDPConn, ipv4Group bool) error {
 	rc, err := uc.SyscallConn()
 	if err != nil {
 		return err
 	}
 	var serr error
 	err = rc.Control(func(fd uintptr) {
-		// IP_MULTICAST_ALL = 49 on Linux; use unix.IP_MULTICAST_ALL for portability.
-		if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MULTICAST_ALL, 0); e != nil {
+		level := unix.IPPROTO_IPV6
+		option := unix.IPV6_MULTICAST_ALL
+		if ipv4Group {
+			level = unix.IPPROTO_IP
+			option = unix.IP_MULTICAST_ALL
+		}
+		if e := unix.SetsockoptInt(int(fd), level, option, 0); e != nil {
 			serr = e
 		}
 	})
@@ -839,13 +902,46 @@ func disableMulticastAll(uc *net.UDPConn) error {
 	return serr
 }
 
-// ListenUDPWithAutoMulticast listens on udpAddr.  For a non-multicast
+func resolveMulticastInterface(ifaceName string) (*net.Interface, error) {
+	if ifaceName == "" {
+		return nil, errors.New("multicast requires an explicit interface")
+	}
+	ifi, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return nil, fmt.Errorf("multicast interface %q: %w", ifaceName, err)
+	}
+	if ifi.Index <= 0 || ifi.Flags&net.FlagUp == 0 ||
+		ifi.Flags&net.FlagMulticast == 0 || ifi.Flags&net.FlagLoopback != 0 {
+		return nil, fmt.Errorf("multicast interface %q must be up, multicast-capable and non-loopback", ifaceName)
+	}
+	return ifi, nil
+}
+
+func validateClientMulticastGroup(udpAddr *net.UDPAddr) error {
+	if udpAddr == nil || udpAddr.Zone != "" || udpAddr.Port < 1 || udpAddr.Port > 65535 ||
+		udpAddr.IP == nil || !udpAddr.IP.IsMulticast() {
+		return errors.New("invalid unscoped multicast UDP address")
+	}
+	if udpAddr.IP.To4() != nil {
+		return nil
+	}
+	ipv6 := udpAddr.IP.To16()
+	if ipv6 == nil {
+		return errors.New("invalid multicast IP address")
+	}
+	scope := ipv6[1] & 0x0f
+	if scope != 3 && scope != 4 && scope != 5 && scope != 8 && scope != 14 {
+		return fmt.Errorf("IPv6 multicast scope %d is not allowed", scope)
+	}
+	return nil
+}
+
+// ListenUDPWithAutoMulticast listens on udpAddr. For a non-multicast
 // destination it is a thin wrapper over net.ListenUDP in the right address
-// family.  For a multicast group it always opens a fresh socket (bound to
-// the wildcard address in the right family with SO_REUSEADDR/REUSEPORT),
-// disables IP_MULTICAST_ALL on Linux and joins the group on every
-// up/multicast-capable interface, or on the named interface if ifaceName
-// is non-empty.
+// family. For a multicast group it opens a fresh reusable socket bound to the
+// exact group address, disables MULTICAST_ALL and joins exactly one explicit,
+// operator-selected interface. The exact bind prevents unicast traffic sent
+// to the same port from entering the forwarding channel.
 func ListenUDPWithAutoMulticast(udpAddr *net.UDPAddr, ifaceName string) (*net.UDPConn, error) {
 	if udpAddr == nil {
 		return nil, fmt.Errorf("nil UDPAddr")
@@ -863,170 +959,255 @@ func ListenUDPWithAutoMulticast(udpAddr *net.UDPAddr, ifaceName string) (*net.UD
 		return net.ListenUDP(network, udpAddr)
 	}
 
-	// Multicast: bind to wildcard in the right family.  We must always
-	// open a fresh socket here; sharing a socket across distinct group
-	// memberships defeats per-group join semantics on Linux.
-	var bind *net.UDPAddr
-	var network string
-	if isV4 {
-		bind = &net.UDPAddr{IP: net.IPv4zero, Port: udpAddr.Port}
-		network = "udp4"
-	} else {
-		bind = &net.UDPAddr{IP: net.IPv6unspecified, Port: udpAddr.Port}
-		network = "udp6"
+	if err := validateClientMulticastGroup(udpAddr); err != nil {
+		return nil, err
+	}
+	ifi, err := resolveMulticastInterface(ifaceName)
+	if err != nil {
+		return nil, err
 	}
 
-	conn, err := ListenUDPReuse(context.Background(), network, bind)
+	// Sharing one socket across distinct memberships defeats per-group join
+	// semantics on Linux. Bind the exact group rather than a wildcard.
+	bind := &net.UDPAddr{IP: append(net.IP(nil), udpAddr.IP...), Port: udpAddr.Port}
+
+	conn, err := listenMulticastUDPReuseExact(bind)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	// Linux: ensure we only receive groups we actually join.
-	if err := disableMulticastAll(conn); err != nil {
+	if err := disableMulticastAll(conn, isV4); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("disableMulticastAll: %w", err)
 	}
 
-	// Join group (same join helpers as before)
 	if isV4 {
 		p := ipv4.NewPacketConn(conn)
-		if err := joinOnInterfacesV4(p, udpAddr, ifaceName); err != nil {
+		if err := p.JoinGroup(ifi, &net.UDPAddr{IP: udpAddr.IP}); err != nil {
 			conn.Close()
-			return nil, err
+			return nil, fmt.Errorf("join IPv4 multicast group on %q: %w", ifaceName, err)
 		}
 	} else {
 		p := ipv6.NewPacketConn(conn)
-		if err := joinOnInterfacesV6(p, udpAddr, ifaceName); err != nil {
+		if err := p.JoinGroup(ifi, &net.UDPAddr{IP: udpAddr.IP}); err != nil {
 			conn.Close()
-			return nil, err
+			return nil, fmt.Errorf("join IPv6 multicast group on %q: %w", ifaceName, err)
 		}
 	}
 	return conn, nil
 }
 
-func joinOnInterfacesV4(p *ipv4.PacketConn, group *net.UDPAddr, ifaceName string) error {
-	if ifaceName != "" {
-		ifi, err := net.InterfaceByName(ifaceName)
-		if err != nil {
-			return fmt.Errorf("iface '%s': %w", ifaceName, err)
-		}
-		return p.JoinGroup(ifi, &net.UDPAddr{IP: group.IP})
-	}
-
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return fmt.Errorf("list ifaces: %w", err)
-	}
-
-	var errs []string
-	joined := 0
-	for _, ifi := range ifaces {
-		if (ifi.Flags&net.FlagUp) == 0 || (ifi.Flags&net.FlagMulticast) == 0 || (ifi.Flags&net.FlagLoopback) != 0 {
-			continue
-		}
-		if err := p.JoinGroup(&ifi, &net.UDPAddr{IP: group.IP}); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", ifi.Name, err))
-			continue
-		}
-		joined++
-	}
-	if joined == 0 {
-		if len(errs) > 0 {
-			return errors.New("failed to join on any iface: " + strings.Join(errs, "; "))
-		}
-		return errors.New("no suitable interfaces found to join multicast")
-	}
-	return nil
-}
-
-func joinOnInterfacesV6(p *ipv6.PacketConn, group *net.UDPAddr, ifaceName string) error {
-	if ifaceName != "" {
-		ifi, err := net.InterfaceByName(ifaceName)
-		if err != nil {
-			return fmt.Errorf("iface '%s': %w", ifaceName, err)
-		}
-		return p.JoinGroup(ifi, &net.UDPAddr{IP: group.IP})
-	}
-
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return fmt.Errorf("list ifaces: %w", err)
-	}
-
-	var errs []string
-	joined := 0
-	for _, ifi := range ifaces {
-		if (ifi.Flags&net.FlagUp) == 0 || (ifi.Flags&net.FlagMulticast) == 0 || (ifi.Flags&net.FlagLoopback) != 0 {
-			continue
-		}
-		if err := p.JoinGroup(&ifi, &net.UDPAddr{IP: group.IP}); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", ifi.Name, err))
-			continue
-		}
-		joined++
-	}
-	if joined == 0 {
-		if len(errs) > 0 {
-			return errors.New("failed to join on any iface: " + strings.Join(errs, "; "))
-		}
-		return errors.New("no suitable interfaces found to join multicast")
-	}
-	return nil
-}
-
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
+const maxUDPForwardSources = 256
+
+var (
+	errUDPForwardSourceLimit = errors.New("UDP forwarding source limit reached")
+	errUDPForwardSetClosed   = errors.New("UDP forwarding set is closed")
+)
+
+type udpForwardPacketConn interface {
+	ReadFromUDP([]byte) (int, *net.UDPAddr, error)
+	WriteToUDP([]byte, *net.UDPAddr) (int, error)
+	Close() error
+}
+
+type udpForwardDatagramChannel interface {
+	ReceiveDatagram(context.Context) ([]byte, error)
+	SendDatagram([]byte) error
+	Close()
+}
+
+type udpForwarding struct {
+	channel   udpForwardDatagramChannel
+	closeOnce sync.Once
+}
+
+func (forwarding *udpForwarding) close() {
+	forwarding.closeOnce.Do(forwarding.channel.Close)
+}
+
+type udpForwardingSet struct {
+	mu       sync.Mutex
+	max      int
+	closed   bool
+	bySource map[string]*udpForwarding
+}
+
+func newUDPForwardingSet(max int) *udpForwardingSet {
+	return &udpForwardingSet{max: max, bySource: make(map[string]*udpForwarding)}
+}
+
+func (set *udpForwardingSet) get(source string) (*udpForwarding, bool) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	return forwarding, ok
+}
+
+func (set *udpForwardingSet) hasCapacity() error {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return errUDPForwardSetClosed
+	}
+	if len(set.bySource) >= set.max {
+		return errUDPForwardSourceLimit
+	}
+	return nil
+}
+
+func (set *udpForwardingSet) add(source string, channel udpForwardDatagramChannel) (*udpForwarding, error) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return nil, errUDPForwardSetClosed
+	}
+	if forwarding, ok := set.bySource[source]; ok {
+		return forwarding, nil
+	}
+	if len(set.bySource) >= set.max {
+		return nil, errUDPForwardSourceLimit
+	}
+	forwarding := &udpForwarding{channel: channel}
+	set.bySource[source] = forwarding
+	return forwarding, nil
+}
+
+func (set *udpForwardingSet) remove(source string, expected *udpForwarding) {
+	set.mu.Lock()
+	forwarding, ok := set.bySource[source]
+	if ok && forwarding == expected {
+		delete(set.bySource, source)
+	} else {
+		forwarding = nil
+	}
+	set.mu.Unlock()
+	if forwarding != nil {
+		forwarding.close()
+	}
+}
+
+func (set *udpForwardingSet) closeAll() {
+	set.mu.Lock()
+	set.closed = true
+	forwardings := make([]*udpForwarding, 0, len(set.bySource))
+	for source, forwarding := range set.bySource {
+		forwardings = append(forwardings, forwarding)
+		delete(set.bySource, source)
+	}
+	set.mu.Unlock()
+	for _, forwarding := range forwardings {
+		forwarding.close()
+	}
+}
+
+func serveUDPForwardListener(
+	ctx context.Context,
+	conn udpForwardPacketConn,
+	remoteUDPAddr *net.UDPAddr,
+	openChannel func(*net.UDPAddr, *net.UDPAddr) (udpForwardDatagramChannel, error),
+) {
+	runCtx, cancel := context.WithCancel(ctx)
+	forwardings := newUDPForwardingSet(maxUDPForwardSources)
+	var goroutines sync.WaitGroup
+	var closeOnce sync.Once
+	closeConn := func() { closeOnce.Do(func() { _ = conn.Close() }) }
+	stopContextClose := context.AfterFunc(runCtx, closeConn)
+	defer func() {
+		cancel()
+		stopContextClose()
+		closeConn()
+		forwardings.closeAll()
+		goroutines.Wait()
+	}()
+
+	buf := make([]byte, 1500)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Error().Msgf("could not read on UDP forwarding socket: %s", err)
+			}
+			return
+		}
+		if addr == nil || addr.IP == nil || addr.Port == 0 {
+			log.Warn().Msgf("ignoring UDP datagram without a valid source tuple: %v", addr)
+			continue
+		}
+		peer := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+		source := peer.String()
+		forwarding, ok := forwardings.get(source)
+		if !ok {
+			if err := forwardings.hasCapacity(); err != nil {
+				if errors.Is(err, errUDPForwardSourceLimit) {
+					log.Warn().Int("max_sources", maxUDPForwardSources).
+						Msgf("dropping datagram from new UDP forwarding source %s", source)
+					continue
+				}
+				return
+			}
+			channel, err := openChannel(peer, remoteUDPAddr)
+			if err != nil {
+				log.Error().Msgf("could not open new UDP forwarding channel: %s", err)
+				return
+			}
+			forwarding, err = forwardings.add(source, channel)
+			if err != nil {
+				channel.Close()
+				if errors.Is(err, errUDPForwardSourceLimit) {
+					continue
+				}
+				return
+			}
+			goroutines.Add(1)
+			go func(source string, peer *net.UDPAddr, forwarding *udpForwarding) {
+				defer goroutines.Done()
+				defer forwardings.remove(source, forwarding)
+				for {
+					dgram, err := forwarding.channel.ReceiveDatagram(runCtx)
+					if err != nil {
+						if runCtx.Err() == nil {
+							log.Error().Msgf("could not receive datagram on UDP forwarding channel: %s", err)
+						}
+						return
+					}
+					if _, err := conn.WriteToUDP(dgram, peer); err != nil {
+						if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+							log.Error().Msgf("could not write datagram on UDP forwarding socket: %s", err)
+						}
+						return
+					}
+				}
+			}(source, peer, forwarding)
+		}
+		if err := forwarding.channel.SendDatagram(buf[:n]); err != nil {
+			if dropOversizedDatagram(err) {
+				continue
+			}
+			forwardings.remove(source, forwarding)
+			log.Error().Msgf("could not send UDP forwarding datagram: %s", err)
+			return
+		}
+	}
+}
+
+// ForwardUDP preserves the historical API. Multicast callers must use
+// ForwardUDPWithInterface so the membership cannot escape onto an arbitrary
+// endpoint-facing interface.
 func (c *Client) ForwardUDP(ctx context.Context, localUDPAddr *net.UDPAddr, remoteUDPAddr *net.UDPAddr) (*net.UDPAddr, error) {
+	return c.ForwardUDPWithInterface(ctx, localUDPAddr, remoteUDPAddr, "")
+}
+
+func (c *Client) ForwardUDPWithInterface(ctx context.Context, localUDPAddr *net.UDPAddr, remoteUDPAddr *net.UDPAddr, ifaceName string) (*net.UDPAddr, error) {
 	log.Debug().Msgf("start UDP forwarding from %s to %s", localUDPAddr, remoteUDPAddr)
-	conn, err := ListenUDPWithAutoMulticast(localUDPAddr, "")
+	conn, err := ListenUDPWithAutoMulticast(localUDPAddr, ifaceName)
 	if err != nil {
 		log.Error().Msgf("could not listen on UDP socket: %s", err)
 		return nil, err
 	}
-	// Close everything when ctx is canceled.
-
-	forwardings := make(map[string]ssh3.Channel)
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, addr, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				log.Error().Msgf("could not read on UDP socket: %s", err)
-				return
-			}
-			channel, ok := forwardings[addr.String()]
-			if !ok {
-				channel, err = c.OpenUDPForwardingChannel(30000, 10, addr, remoteUDPAddr)
-				if err != nil {
-					log.Error().Msgf("could open new UDP forwarding channel: %s", err)
-					return
-				}
-				forwardings[addr.String()] = channel
-
-				go func() {
-					for {
-						dgram, err := channel.ReceiveDatagram(ctx)
-						if err != nil {
-							log.Error().Msgf("could open receive datagram on channel: %s", err)
-							return
-						}
-						_, err = conn.WriteToUDP(dgram, addr)
-						if err != nil {
-							log.Error().Msgf("could open write datagram on socket: %s", err)
-							return
-						}
-					}
-				}()
-			}
-			err = channel.SendDatagram(buf[:n])
-			if err != nil {
-				if dropOversizedDatagram(err) {
-					continue
-				}
-				log.Error().Msgf("could not send datagram: %s", err)
-				return
-			}
-		}
-	}()
+	go serveUDPForwardListener(ctx, conn, remoteUDPAddr, func(local, remote *net.UDPAddr) (udpForwardDatagramChannel, error) {
+		return c.OpenUDPForwardingChannel(30000, 10, local, remote)
+	})
 	return conn.LocalAddr().(*net.UDPAddr), nil
 }
 
@@ -1189,7 +1370,25 @@ func (c *Client) ReverseTCP(ctx context.Context, clientTargetAddr *net.TCPAddr, 
 // for the server-side setup-failure handshake, and for how per-connection
 // data channels are routed via the central reverseDispatcher.
 func (c *Client) ReverseUDP(ctx context.Context, clientTargetAddr *net.UDPAddr, serverBindAddr *net.UDPAddr) (*net.UDPAddr, error) {
+	return c.ReverseUDPWithInterface(ctx, clientTargetAddr, serverBindAddr, "")
+}
+
+func (c *Client) ReverseUDPWithInterface(ctx context.Context, clientTargetAddr *net.UDPAddr, serverBindAddr *net.UDPAddr, multicastInterface string) (*net.UDPAddr, error) {
 	log.Debug().Msgf("request reverse UDP forwarding: server bind %s -> client target %s", serverBindAddr, clientTargetAddr)
+	if clientTargetAddr == nil || serverBindAddr == nil {
+		return serverBindAddr, errors.New("reverse UDP requires client target and server bind addresses")
+	}
+	if clientTargetAddr.IP.IsMulticast() {
+		if clientTargetAddr.IP.To4() != nil {
+			return serverBindAddr, errors.New("CMXsafe reverse multicast target must use IPv6")
+		}
+		if err := validateClientMulticastGroup(clientTargetAddr); err != nil {
+			return serverBindAddr, err
+		}
+		if _, err := resolveMulticastInterface(multicastInterface); err != nil {
+			return serverBindAddr, err
+		}
+	}
 
 	forwardingChannel, err := c.RequestUDPReverseChannel(30000, 10, serverBindAddr, clientTargetAddr)
 	if err != nil {
@@ -1208,7 +1407,7 @@ func (c *Client) ReverseUDP(ctx context.Context, clientTargetAddr *net.UDPAddr, 
 		log.Debug().Msgf("server acknowledged reverse UDP setup on %s", serverBindAddr)
 	}
 
-	c.registerReverseUDP(ctx, serverBindAddr, clientTargetAddr)
+	c.registerReverseUDP(ctx, serverBindAddr, clientTargetAddr, multicastInterface)
 	forwardingChannel.Close()
 	return serverBindAddr, nil
 }

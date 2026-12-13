@@ -314,6 +314,24 @@ type udpPair struct {
 	source       string
 }
 
+type udpForwardStarter interface {
+	ForwardUDPWithInterface(context.Context, *net.UDPAddr, *net.UDPAddr, string) (*net.UDPAddr, error)
+}
+
+type udpReverseStarter interface {
+	ReverseUDPWithInterface(context.Context, *net.UDPAddr, *net.UDPAddr, string) (*net.UDPAddr, error)
+}
+
+func startConfiguredUDPForward(ctx context.Context, forwarder udpForwardStarter, pair udpPair, multicastInterface string) error {
+	_, err := forwarder.ForwardUDPWithInterface(ctx, pair.clientLocal, pair.serverRemote, multicastInterface)
+	return err
+}
+
+func startConfiguredUDPReverse(ctx context.Context, forwarder udpReverseStarter, pair udpPair, multicastInterface string) error {
+	_, err := forwarder.ReverseUDPWithInterface(ctx, pair.clientLocal, pair.serverRemote, multicastInterface)
+	return err
+}
+
 func parseTCPPair(spec string) (tcpPair, error) {
 	localIP, localPort, remoteIP, remotePort, err := parseAddrPort(spec)
 	if err != nil {
@@ -540,6 +558,7 @@ func ClientMain() int {
 	noPKCE := flag.Bool("no-pkce", false, "if set perform PKCE challenge-response with oidc")
 	forwardSSHAgent := flag.Bool("forward-agent", false, "if set, forwards ssh agent to be used with sshv2 connections on the remote host")
 	noSession := flag.Bool("no-session", false, "do not open a remote session; keep configured forwards active until the connection closes or a signal is received (OpenSSH -N equivalent)")
+	multicastInterface := flag.String("multicast-interface", "", "endpoint interface used for local UDP multicast membership and delivery; required when a forward listens on, or a reverse forward targets, a multicast group")
 	var forwardUDPSpecs stringList
 	flag.Var(&forwardUDPSpecs, "forward-udp", "if set, forward a UDP socket. Syntax: <local_bind_port>/<local_bind_ip>@<remote_port>/<remote_ip>. The client opens a UDP socket on local_bind_ip:local_bind_port and relays datagrams over the QUIC tunnel to the server, which sends them to remote_ip:remote_port. May be specified multiple times; a single value may also carry several comma-separated specs (used for UDP multicast groups).")
 	var forwardTCPSpecs stringList
@@ -879,7 +898,7 @@ func ClientMain() int {
 		}
 	}
 	for _, pair := range forwardUDPPairs {
-		if _, err := c.ForwardUDP(ctx, pair.clientLocal, pair.serverRemote); err != nil {
+		if err := startConfiguredUDPForward(ctx, c, pair, *multicastInterface); err != nil {
 			log.Error().Msgf("could not forward UDP %s: %s", pair.source, err)
 			return -1
 		}
@@ -912,7 +931,7 @@ func ClientMain() int {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, err := c.ReverseUDP(ctx, pair.clientLocal, pair.serverRemote); err != nil {
+				if err := startConfiguredUDPReverse(ctx, c, pair, *multicastInterface); err != nil {
 					errCh <- fmt.Errorf("reverse UDP %s: %w", pair.source, err)
 				}
 			}()

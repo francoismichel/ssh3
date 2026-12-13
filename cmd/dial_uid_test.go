@@ -171,3 +171,22 @@ func TestHelperV2AcceptsRFC3306SiteLocalGroupWithRFC3307DynamicID(t *testing.T) 
 		t.Fatal("RFC 3307 dynamic group ID does not have its high-order bit set")
 	}
 }
+
+func TestValidateHelperMulticastBoundAddressRequiresExactGroup(t *testing.T) {
+	requested := &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00:ca5e:42::8000:1"), Port: 24101}
+	if err := validateHelperMulticastBoundAddress(&net.UDPAddr{IP: append(net.IP(nil), requested.IP...), Port: requested.Port}, requested); err != nil {
+		t.Fatalf("exact group bind rejected: %v", err)
+	}
+	for name, local := range map[string]*net.UDPAddr{
+		"wildcard":    {IP: net.IPv6unspecified, Port: requested.Port},
+		"other-group": {IP: net.ParseIP("ff35:40:fd00:ca5e:42::8000:2"), Port: requested.Port},
+		"other-port":  {IP: requested.IP, Port: requested.Port + 1},
+		"ipv4":        {IP: net.ParseIP("239.1.1.1"), Port: requested.Port},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateHelperMulticastBoundAddress(local, requested); err == nil {
+				t.Fatal("mismatched helper bind accepted")
+			}
+		})
+	}
+}

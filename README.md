@@ -63,10 +63,19 @@ unknown protocol versions, and missing helpers are rejected. Multicast is
 available only through the explicit protocol-v2 UDP operations: a permitted
 forward may connect from the authenticated endpoint's canonical IPv6 to an
 unscoped IPv6 multicast group, and a permitted reverse forward may obtain a
-reusable `[::]:port` socket joined to that group. Each authorized session owns
-one such socket; the kernel performs fanout to sockets joined to the same
-group/port. These exceptions do not make a multicast address a canonical
-identity or relax the UID ownership check on returned descriptors.
+reusable socket bound to the exact `group:port` and joined to that group on the
+helper's operator-pinned interface. Each authorized session owns one such
+socket; the kernel performs fanout to sockets joined to the same group/port.
+The exact bind excludes unrelated unicast traffic sent to the same port.
+
+When a client-side `-forward-udp` listens on a multicast group, or a
+`-reverse-udp` delivers to a local multicast group, the client additionally
+requires `-multicast-interface IFACE`. The interface must exist, be up,
+multicast-capable and non-loopback. SSH3 binds the exact group, joins only that
+interface, and closes the membership and all per-source channels with the
+conversation. It never falls back to joining every interface. These
+exceptions do not make a multicast address a canonical identity or relax the
+UID ownership check on returned descriptors.
 
 Verification for this fork:
 
@@ -381,6 +390,8 @@ Usage of ssh3:
         if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport
   -forward-udp string
         if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport
+  -multicast-interface string
+        endpoint interface used for local UDP multicast membership and delivery; required for multicast local listeners/targets
   -proxy-jump string
     	if set, performs a proxy jump using the specified remote host as proxy
   -insecure

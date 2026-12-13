@@ -174,6 +174,54 @@ func dialMirrorTCP(ctx context.Context, channel ssh3Channel, peer, target *net.T
 }
 
 func dialMirrorUDP(channel ssh3Channel, peer, target *net.UDPAddr) (*net.UDPConn, func(), error) {
+	return dialMirrorUDPWithInterface(context.Background(), channel, peer, target, "")
+}
+
+func dialMirrorUDPSocket(ctx context.Context, peer, target *net.UDPAddr, ifaceName string) (*net.UDPConn, error) {
+	if target.IP.IsMulticast() {
+		if target.IP.To4() != nil {
+			return nil, errors.New("CMXsafe mirror multicast target must use IPv6")
+		}
+		if err := validateClientMulticastGroup(target); err != nil {
+			return nil, err
+		}
+		ifi, err := resolveMulticastInterface(ifaceName)
+		if err != nil {
+			return nil, err
+		}
+		dialer := net.Dialer{
+			LocalAddr: peer,
+			Control: func(_, _ string, raw syscall.RawConn) error {
+				var socketErr error
+				if controlErr := raw.Control(func(fd uintptr) {
+					if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_IF, ifi.Index); e != nil {
+						socketErr = e
+						return
+					}
+					if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_LOOP, 1); e != nil {
+						socketErr = e
+					}
+				}); controlErr != nil {
+					return controlErr
+				}
+				return socketErr
+			},
+		}
+		rawConn, err := dialer.DialContext(ctx, "udp6", target.String())
+		if err != nil {
+			return nil, err
+		}
+		conn, ok := rawConn.(*net.UDPConn)
+		if !ok {
+			rawConn.Close()
+			return nil, fmt.Errorf("mirror multicast dial returned %T", rawConn)
+		}
+		return conn, nil
+	}
+	return net.DialUDP("udp6", peer, target)
+}
+
+func dialMirrorUDPWithInterface(ctx context.Context, channel ssh3Channel, peer, target *net.UDPAddr, ifaceName string) (*net.UDPConn, func(), error) {
 	if peer == nil || peer.Zone != "" || target == nil {
 		return nil, nil, errors.New("invalid UDP mirror tuple")
 	}
@@ -185,7 +233,7 @@ func dialMirrorUDP(channel ssh3Channel, peer, target *net.UDPAddr) (*net.UDPConn
 		return nil, nil, err
 	}
 	release := func() { _ = endpointdPeer("release", leaseID, peer.IP) }
-	conn, err := net.DialUDP("udp6", peer, target)
+	conn, err := dialMirrorUDPSocket(ctx, peer, target, ifaceName)
 	if err != nil {
 		release()
 		return nil, nil, fmt.Errorf("dial UDP mirror socket: %w", err)

@@ -15,6 +15,7 @@ jq -e '
   (.capabilities | index("cmxsafe-uid-helper-protocol-v2")) != null and
   (.capabilities | index("udp-forwarding")) != null and
   (.capabilities | index("ipv6-multicast-kernel-fanout-v1")) != null and
+  (.capabilities | index("ipv6-multicast-pinned-endpoint-interface-v1")) != null and
   (.runtime_dependencies | length) == 1 and
   (.runtime_dependencies[0].component == "ssh3-uid-helper") and
   (.runtime_dependencies[0].protocol_version == 2) and

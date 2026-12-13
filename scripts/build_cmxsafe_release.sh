@@ -107,6 +107,7 @@ jq -n \
         "cmxsafe-session-bound-pubkey-auth-v1",
         "cmxsafe-uid-helper-protocol-v2",
         "ipv6-multicast-kernel-fanout-v1",
+        "ipv6-multicast-pinned-endpoint-interface-v1",
         "tcp-forwarding",
         "udp-forwarding"
       ],

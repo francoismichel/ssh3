@@ -230,6 +230,14 @@ func buildHelperMulticastJoinRequest(uid uint32, group *net.UDPAddr) ([]byte, ui
 	return request, requestID, unix.SOCK_DGRAM, nil
 }
 
+func validateHelperMulticastBoundAddress(local, requested *net.UDPAddr) error {
+	if local == nil || requested == nil || local.IP.To4() != nil || local.IP.To16() == nil ||
+		!local.IP.Equal(requested.IP) || local.Port != requested.Port {
+		return fmt.Errorf("helper multicast UDP bind mismatch: got %v, want [%s]:%d", local, requested.IP, requested.Port)
+	}
+	return nil
+}
+
 func buildHelperServiceRequest(uid uint32, network string, port int) ([]byte, uint64, int, error) {
 	if port < helperMinServicePort || port > 65535 {
 		return nil, 0, 0, fmt.Errorf("service port must be between %d and 65535", helperMinServicePort)
@@ -702,7 +710,8 @@ func bindIdentityUDP(uid uint32, requested *net.UDPAddr) (*net.UDPConn, error) {
 }
 
 // bindIdentityUDPMulticast obtains one reusable socket for this authenticated
-// session, bound to [::]:port and joined to the requested group by the helper.
+// session, bound to the exact group and port and joined by the helper. The
+// exact bind excludes unrelated unicast traffic sent to the same UDP port.
 // Every authorized session gets its own socket; the kernel, not SSH3, fans a
 // multicast datagram out to all sockets joined to the same group and port.
 func bindIdentityUDPMulticast(uid uint32, requested *net.UDPAddr) (*net.UDPConn, error) {
@@ -737,9 +746,13 @@ func bindIdentityUDPMulticast(uid uint32, requested *net.UDPAddr) (*net.UDPConn,
 		return nil, fmt.Errorf("helper returned %T for multicast UDP service", packet)
 	}
 	local, ok := udp.LocalAddr().(*net.UDPAddr)
-	if !ok || local.IP.To4() != nil || local.IP.To16() == nil || !local.IP.IsUnspecified() || local.Port != requested.Port {
+	if !ok {
 		udp.Close()
-		return nil, fmt.Errorf("helper multicast UDP bind mismatch: got %v, want [::]:%d", udp.LocalAddr(), requested.Port)
+		return nil, fmt.Errorf("helper multicast UDP bind mismatch: got %v, want [%s]:%d", udp.LocalAddr(), requested.IP, requested.Port)
+	}
+	if err := validateHelperMulticastBoundAddress(local, requested); err != nil {
+		udp.Close()
+		return nil, err
 	}
 	return udp, nil
 }
