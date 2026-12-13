@@ -8,7 +8,40 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	ssh3 "github.com/francoismichel/ssh3"
+	ssh3Messages "github.com/francoismichel/ssh3/message"
 )
+
+type testReverseSetupChannel struct {
+	payload    []byte
+	closeCalls int
+}
+
+func (channel *testReverseSetupChannel) WriteData(payload []byte, dataType ssh3Messages.SSHDataType) (int, error) {
+	if dataType != ssh3Messages.SSH_EXTENDED_DATA_NONE {
+		return 0, errors.New("unexpected setup ack data type")
+	}
+	channel.payload = append([]byte(nil), payload...)
+	return len(payload), nil
+}
+
+func (channel *testReverseSetupChannel) Close() {
+	channel.closeCalls++
+}
+
+func TestAcknowledgeReverseSetupClosesRequestChannel(t *testing.T) {
+	channel := &testReverseSetupChannel{}
+	if err := acknowledgeReverseSetup(channel); err != nil {
+		t.Fatal(err)
+	}
+	if len(channel.payload) != 1 || channel.payload[0] != ssh3.ReverseSetupAckOK {
+		t.Fatalf("setup acknowledgement = %v, want OK", channel.payload)
+	}
+	if channel.closeCalls != 1 {
+		t.Fatalf("request channel Close called %d times, want once", channel.closeCalls)
+	}
+}
 
 type blockingReverseTCPListener struct {
 	acceptStarted chan struct{}
@@ -278,6 +311,51 @@ func TestReverseUDPForwardingSetEnforcesSourceLimitAndClosesChannels(t *testing.
 	}
 	if err := set.hasCapacity(); !errors.Is(err, errUDPReverseForwardingsClosed) {
 		t.Fatalf("closed set capacity error = %v", err)
+	}
+}
+
+func TestReverseUDPForwardingSetExpiresIdleSourceAndRecoversCapacity(t *testing.T) {
+	set := newReverseUDPForwardingSetWithIdleTimeout(1, time.Minute)
+	channel := newTestReverseUDPChannel()
+	if _, err := set.add("[2001:db8::1]:10001", channel); err != nil {
+		t.Fatal(err)
+	}
+	if err := set.hasCapacity(); !errors.Is(err, errUDPReverseSourceLimit) {
+		t.Fatalf("capacity before expiry = %v, want %v", err, errUDPReverseSourceLimit)
+	}
+	set.expireIdle(time.Now().Add(2 * time.Minute))
+	if err := set.hasCapacity(); err != nil {
+		t.Fatalf("capacity after expiry: %v", err)
+	}
+	if got := channel.closeCalls.Load(); got != 1 {
+		t.Fatalf("expired channel Close called %d times, want once", got)
+	}
+	if _, ok := set.get("[2001:db8::1]:10001"); ok {
+		t.Fatal("expired source remained registered")
+	}
+}
+
+func TestMulticastReverseListenerRegistryDeduplicatesAndLimitsPerConversation(t *testing.T) {
+	registry := newMulticastReverseListenerRegistry(2)
+	first := &net.UDPAddr{IP: net.ParseIP("ff35::1"), Port: 10201}
+	second := &net.UDPAddr{IP: net.ParseIP("ff35::2"), Port: 10201}
+	third := &net.UDPAddr{IP: net.ParseIP("ff35::3"), Port: 10201}
+	firstKey, err := registry.reserve(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.reserve(first); !errors.Is(err, errMulticastReverseListenerDuplicate) {
+		t.Fatalf("duplicate reservation error = %v, want %v", err, errMulticastReverseListenerDuplicate)
+	}
+	if _, err := registry.reserve(second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.reserve(third); !errors.Is(err, errMulticastReverseListenerLimit) {
+		t.Fatalf("over-limit reservation error = %v, want %v", err, errMulticastReverseListenerLimit)
+	}
+	registry.release(firstKey)
+	if _, err := registry.reserve(third); err != nil {
+		t.Fatalf("reservation after release: %v", err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 
 	ssh3 "github.com/francoismichel/ssh3/message"
 	"github.com/francoismichel/ssh3/util"
@@ -90,6 +91,7 @@ type Channel interface {
 	addDatagram(datagram []byte) bool
 	maybeSendHeader() error
 	setDgramQueue(*util.DatagramsQueue)
+	startDatagramCloseMonitor()
 }
 
 type channelImpl struct {
@@ -101,6 +103,9 @@ type channelImpl struct {
 	datagramSender util.SSH3DatagramSenderFunc
 
 	channelCloseListener
+	closeOnce   sync.Once
+	monitorOnce sync.Once
+	closed      chan struct{}
 
 	recv interface {
 		io.Reader
@@ -479,6 +484,7 @@ func NewChannel(conversationStreamID uint64, conversationID ConversationID, chan
 		datagramsQueue:       util.NewDatagramsQueue(datagramsQueueSize),
 		datagramSender:       datagramSender,
 		channelCloseListener: channelCloseListener,
+		closed:               make(chan struct{}),
 		header:               header,
 		confirmSent:          confirmSent,
 		confirmReceived:      confirmReceived,
@@ -594,19 +600,31 @@ func (c *channelImpl) sendMessage(m ssh3.Message) error {
 
 // blocks until the datagram is added
 func (c *channelImpl) waitAddDatagram(ctx context.Context, datagram []byte) error {
-	return c.datagramsQueue.WaitAdd(ctx, datagram)
+	return c.datagramsQueue.WaitAddUntilClosed(ctx, c.closed, datagram)
 }
 
-// blocks until the datagram is added
+// addDatagram never blocks. HTTP/3 datagrams are unreliable by design, so a
+// full per-channel queue must drop instead of stalling the conversation-wide
+// receiver and starving unrelated channels.
 func (c *channelImpl) addDatagram(datagram []byte) bool {
+	select {
+	case <-c.closed:
+		return false
+	default:
+	}
 	return c.datagramsQueue.Add(datagram)
 }
 
 func (c *channelImpl) ReceiveDatagram(ctx context.Context) ([]byte, error) {
-	return c.datagramsQueue.WaitNext(ctx)
+	return c.datagramsQueue.WaitNextUntilClosed(ctx, c.closed)
 }
 
 func (c *channelImpl) SendDatagram(datagram []byte) error {
+	select {
+	case <-c.closed:
+		return net.ErrClosed
+	default:
+	}
 	c.maybeSendHeader()
 	if c.datagramSender == nil {
 		return SentDatagramOnNonDatagramChannel{c.ChannelID()}
@@ -624,7 +642,51 @@ func (c *channelImpl) CancelRead() {
 }
 
 func (c *channelImpl) Close() {
-	c.send.Close()
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		// UDP data channels use the stream only for their open handshake and
+		// lifetime signal. Once the datagram channel is closed there is no
+		// remaining read half to preserve, so cancel it as well. This prevents
+		// the FIN monitor from surviving an idle-source expiry when a peer does
+		// not close its own write half.
+		if c.ChannelType() == "cmxsafe-direct-udp-v1" || c.ChannelType() == "cmxsafe-open-reverse-udp-v1" {
+			c.recv.CancelRead(42)
+		}
+		_ = c.send.Close()
+		if c.channelCloseListener != nil {
+			c.channelCloseListener.onChannelClose(c)
+		}
+	})
+}
+
+// startDatagramCloseMonitor is used only by UDP data channels. Their payload
+// travels in HTTP/3 datagrams, so no regular stream reader would otherwise
+// observe the peer's FIN and release the channel from its conversation.
+func (c *channelImpl) startDatagramCloseMonitor() {
+	c.monitorOnce.Do(func() {
+		select {
+		case <-c.closed:
+			return
+		default:
+		}
+		go func() {
+			for {
+				message, err := c.NextMessage()
+				if err != nil {
+					c.Close()
+					return
+				}
+				if message != nil {
+					// UDP data channels carry no stream payload after their
+					// open confirmation. Treat any such payload as a protocol
+					// error and stop retaining the channel.
+					c.CancelRead()
+					c.Close()
+					return
+				}
+			}
+		}()
+	})
 }
 
 func (c *channelImpl) MaxPacketSize() uint64 {

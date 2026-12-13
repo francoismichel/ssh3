@@ -77,6 +77,18 @@ conversation. It never falls back to joining every interface. These
 exceptions do not make a multicast address a canonical identity or relax the
 UID ownership check on returned descriptors.
 
+CMXsafe multicast v1 is deliberately single-direction per `group:port` and
+SSH3 conversation. `-forward-udp` latches that tuple to publish;
+`-reverse-udp` latches it to subscribe. Repeating channels in the same
+direction is allowed, but attempting both directions for the same tuple fails
+closed on both the client and gateway. This prevents a locally delivered
+subscription datagram from being captured and published back into the group.
+Switching direction requires a new conversation (the control-plane mode change
+already requires a restart). A conversation may own at most 64 distinct
+multicast reverse listeners; duplicate listeners are rejected. Each UDP
+listener keeps at most 256 source channels and expires an idle source after two
+minutes when new capacity is needed.
+
 Library integrations must give `client.Dial` exclusive ownership of the QUIC
 connection. This fork supports one SSH3 conversation per client QUIC
 connection; `Client.Close` closes both the conversation and that transport so

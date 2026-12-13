@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/francoismichel/ssh3/util"
 	"github.com/quic-go/quic-go"
@@ -12,6 +13,8 @@ import (
 const (
 	maxPendingDatagramChannels    = 256
 	maxPendingDatagramsPerChannel = 10
+	maxClosedDatagramChannelIDs   = 256
+	pendingDatagramLifetime       = 10 * time.Second
 )
 
 var (
@@ -51,27 +54,50 @@ func (m *conversationsManager) removeConversation(conversation *Conversation) {
 }
 
 type channelsManager struct {
-	channels            map[util.ChannelID]Channel
-	danglingDgramQueues map[util.ChannelID]*util.DatagramsQueue
-	closed              bool
-	lock                sync.Mutex
+	channels             map[util.ChannelID]Channel
+	danglingDgramQueues  map[util.ChannelID]*util.DatagramsQueue
+	danglingDgramCreated map[util.ChannelID]time.Time
+	closedChannelIDs     map[util.ChannelID]struct{}
+	closedChannelOrder   []util.ChannelID
+	closed               bool
+	lock                 sync.Mutex
+	now                  func() time.Time
 }
 
 func newChannelsManager() *channelsManager {
-	return &channelsManager{channels: make(map[util.ChannelID]Channel), danglingDgramQueues: make(map[util.ChannelID]*util.DatagramsQueue)}
+	return &channelsManager{
+		channels:             make(map[util.ChannelID]Channel),
+		danglingDgramQueues:  make(map[util.ChannelID]*util.DatagramsQueue),
+		danglingDgramCreated: make(map[util.ChannelID]time.Time),
+		closedChannelIDs:     make(map[util.ChannelID]struct{}),
+		now:                  time.Now,
+	}
+}
+
+func (m *channelsManager) pruneExpiredPendingLocked(now time.Time) {
+	for id, created := range m.danglingDgramCreated {
+		if now.Sub(created) >= pendingDatagramLifetime {
+			delete(m.danglingDgramCreated, id)
+			delete(m.danglingDgramQueues, id)
+		}
+	}
 }
 
 func (m *channelsManager) addChannel(channel Channel) {
 	m.lock.Lock()
 	if m.closed {
 		m.lock.Unlock()
+		channel.CancelRead()
 		channel.Close()
 		return
 	}
+	m.pruneExpiredPendingLocked(m.now())
 	if dgramsQueue, ok := m.danglingDgramQueues[channel.ChannelID()]; ok {
 		channel.setDgramQueue(dgramsQueue)
 		delete(m.danglingDgramQueues, channel.ChannelID())
+		delete(m.danglingDgramCreated, channel.ChannelID())
 	}
+	delete(m.closedChannelIDs, channel.ChannelID())
 	m.channels[util.ChannelID(channel.ChannelID())] = channel
 	m.lock.Unlock()
 }
@@ -86,6 +112,10 @@ func (m *channelsManager) channelOrQueueDatagram(id util.ChannelID, datagram []b
 	if m.closed {
 		return nil, errChannelsManagerClosed
 	}
+	if _, closed := m.closedChannelIDs[id]; closed {
+		return nil, fmt.Errorf("%w: channel %d is already closed", errPendingDatagramDropped, id)
+	}
+	m.pruneExpiredPendingLocked(m.now())
 	if channel, ok := m.channels[id]; ok {
 		return channel, nil
 	}
@@ -96,6 +126,7 @@ func (m *channelsManager) channelOrQueueDatagram(id util.ChannelID, datagram []b
 		}
 		queue = util.NewDatagramsQueue(maxPendingDatagramsPerChannel)
 		m.danglingDgramQueues[id] = queue
+		m.danglingDgramCreated[id] = m.now()
 	}
 	// ReceiveDatagram owns its input only for the duration of the call. Keep an
 	// independent copy while the channel-opening race is unresolved.
@@ -109,7 +140,21 @@ func (m *channelsManager) channelOrQueueDatagram(id util.ChannelID, datagram []b
 func (m *channelsManager) removeChannel(channel Channel) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
-	delete(m.channels, util.ChannelID(channel.ChannelID()))
+	id := util.ChannelID(channel.ChannelID())
+	if _, exists := m.channels[id]; !exists {
+		return
+	}
+	delete(m.channels, id)
+	if _, exists := m.closedChannelIDs[id]; exists {
+		return
+	}
+	if len(m.closedChannelOrder) >= maxClosedDatagramChannelIDs {
+		oldest := m.closedChannelOrder[0]
+		m.closedChannelOrder = m.closedChannelOrder[1:]
+		delete(m.closedChannelIDs, oldest)
+	}
+	m.closedChannelIDs[id] = struct{}{}
+	m.closedChannelOrder = append(m.closedChannelOrder, id)
 }
 
 func (m *channelsManager) onChannelClose(channel Channel) {
@@ -120,7 +165,25 @@ func (m *channelsManager) onChannelClose(channel Channel) {
 // Conversation.Close and releases every payload still awaiting a channel.
 func (m *channelsManager) close() {
 	m.lock.Lock()
+	if m.closed {
+		m.lock.Unlock()
+		return
+	}
 	m.closed = true
 	clear(m.danglingDgramQueues)
+	clear(m.danglingDgramCreated)
+	clear(m.closedChannelIDs)
+	m.closedChannelOrder = nil
+	channels := make([]Channel, 0, len(m.channels))
+	for id, channel := range m.channels {
+		channels = append(channels, channel)
+		delete(m.channels, id)
+	}
 	m.lock.Unlock()
+	// Never close a channel while holding the manager lock: Channel.Close
+	// calls back into onChannelClose.
+	for _, channel := range channels {
+		channel.CancelRead()
+		channel.Close()
+	}
 }

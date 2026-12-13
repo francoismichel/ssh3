@@ -150,7 +150,15 @@ func forwardAgent(parent context.Context, channel ssh3.Channel) error {
 }
 
 func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net.TCPConn) {
+	var pumps sync.WaitGroup
+	pumps.Add(2)
+	stopContextClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		channel.CancelRead()
+		channel.Close()
+	})
 	go func() {
+		defer pumps.Done()
 		defer conn.CloseWrite()
 		for {
 			select {
@@ -191,6 +199,7 @@ func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 	}()
 
 	go func() {
+		defer pumps.Done()
 		defer channel.Close()
 		defer conn.CloseRead()
 		buf := make([]byte, channel.MaxPacketSize())
@@ -223,6 +232,12 @@ func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 				return
 			}
 		}
+	}()
+	go func() {
+		pumps.Wait()
+		stopContextClose()
+		_ = conn.Close()
+		channel.Close()
 	}()
 }
 
@@ -1021,7 +1036,10 @@ func ListenUDPWithAutoMulticast(udpAddr *net.UDPAddr, ifaceName string) (*net.UD
 
 //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
-const maxUDPForwardSources = 256
+const (
+	maxUDPForwardSources        = 256
+	udpForwardSourceIdleTimeout = 2 * time.Minute
+)
 
 var (
 	errUDPForwardSourceLimit = errors.New("UDP forwarding source limit reached")
@@ -1041,8 +1059,9 @@ type udpForwardDatagramChannel interface {
 }
 
 type udpForwarding struct {
-	channel   udpForwardDatagramChannel
-	closeOnce sync.Once
+	channel      udpForwardDatagramChannel
+	lastActivity time.Time
+	closeOnce    sync.Once
 }
 
 func (forwarding *udpForwarding) close() {
@@ -1050,24 +1069,66 @@ func (forwarding *udpForwarding) close() {
 }
 
 type udpForwardingSet struct {
-	mu       sync.Mutex
-	max      int
-	closed   bool
-	bySource map[string]*udpForwarding
+	mu          sync.Mutex
+	max         int
+	idleTimeout time.Duration
+	closed      bool
+	bySource    map[string]*udpForwarding
 }
 
 func newUDPForwardingSet(max int) *udpForwardingSet {
-	return &udpForwardingSet{max: max, bySource: make(map[string]*udpForwarding)}
+	return newUDPForwardingSetWithIdleTimeout(max, udpForwardSourceIdleTimeout)
+}
+
+func newUDPForwardingSetWithIdleTimeout(max int, idleTimeout time.Duration) *udpForwardingSet {
+	return &udpForwardingSet{max: max, idleTimeout: idleTimeout, bySource: make(map[string]*udpForwarding)}
 }
 
 func (set *udpForwardingSet) get(source string) (*udpForwarding, bool) {
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	forwarding, ok := set.bySource[source]
+	if ok {
+		forwarding.lastActivity = time.Now()
+	}
 	return forwarding, ok
 }
 
+func (set *udpForwardingSet) touch(source string, expected *udpForwarding) bool {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	if !ok || forwarding != expected {
+		return false
+	}
+	forwarding.lastActivity = time.Now()
+	return true
+}
+
+// expireIdle releases capacity only when a new source needs it. This avoids a
+// timer goroutine per source while ensuring a forwarding-only session cannot
+// permanently consume all slots with one-shot UDP tuples.
+func (set *udpForwardingSet) expireIdle(now time.Time) {
+	set.mu.Lock()
+	if set.closed || set.idleTimeout <= 0 {
+		set.mu.Unlock()
+		return
+	}
+	expired := make([]*udpForwarding, 0)
+	for source, forwarding := range set.bySource {
+		if now.Sub(forwarding.lastActivity) >= set.idleTimeout {
+			delete(set.bySource, source)
+			expired = append(expired, forwarding)
+		}
+	}
+	set.mu.Unlock()
+	for _, forwarding := range expired {
+		forwarding.close()
+	}
+}
+
 func (set *udpForwardingSet) hasCapacity() error {
+	set.expireIdle(time.Now())
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	if set.closed {
@@ -1091,7 +1152,7 @@ func (set *udpForwardingSet) add(source string, channel udpForwardDatagramChanne
 	if len(set.bySource) >= set.max {
 		return nil, errUDPForwardSourceLimit
 	}
-	forwarding := &udpForwarding{channel: channel}
+	forwarding := &udpForwarding{channel: channel, lastActivity: time.Now()}
 	set.bySource[source] = forwarding
 	return forwarding, nil
 }
@@ -1194,6 +1255,9 @@ func serveUDPForwardListener(
 						}
 						return
 					}
+					if !forwardings.touch(source, forwarding) {
+						return
+					}
 					if _, err := conn.WriteToUDP(dgram, peer); err != nil {
 						if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
 							log.Error().Msgf("could not write datagram on UDP forwarding socket: %s", err)
@@ -1214,6 +1278,19 @@ func serveUDPForwardListener(
 	}
 }
 
+// forwardingContext binds a local listener to both the caller's requested
+// lifetime and the SSH3 conversation. CLI callers historically pass a
+// background context, so relying on the caller alone would leave local
+// forwarding sockets and multicast memberships open after a disconnect.
+func forwardingContext(parent, conversation context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	stopConversationCancel := context.AfterFunc(conversation, cancel)
+	return ctx, func() {
+		stopConversationCancel()
+		cancel()
+	}
+}
+
 // ForwardUDP preserves the historical API. Multicast callers must use
 // ForwardUDPWithInterface so the membership cannot escape onto an arbitrary
 // endpoint-facing interface.
@@ -1228,24 +1305,41 @@ func (c *Client) ForwardUDPWithInterface(ctx context.Context, localUDPAddr *net.
 		log.Error().Msgf("could not listen on UDP socket: %s", err)
 		return nil, err
 	}
-	go serveUDPForwardListener(ctx, conn, remoteUDPAddr, func(local, remote *net.UDPAddr) (udpForwardDatagramChannel, error) {
-		return c.OpenUDPForwardingChannel(30000, 10, local, remote)
-	})
+	if localUDPAddr.IP != nil && localUDPAddr.IP.IsMulticast() {
+		if err := c.Conversation.RegisterMulticastDirection(localUDPAddr, ssh3.MulticastPublish); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	runCtx, stop := forwardingContext(ctx, c.Context())
+	go func() {
+		defer stop()
+		serveUDPForwardListener(runCtx, conn, remoteUDPAddr, func(local, remote *net.UDPAddr) (udpForwardDatagramChannel, error) {
+			return c.OpenUDPForwardingChannel(30000, 10, local, remote)
+		})
+	}()
 	return conn.LocalAddr().(*net.UDPAddr), nil
 }
 
 func (c *Client) ForwardTCP(ctx context.Context, localTCPAddr *net.TCPAddr, remoteTCPAddr *net.TCPAddr) (*net.TCPAddr, error) {
 	log.Debug().Msgf("start TCP forwarding from %s to %s", localTCPAddr, remoteTCPAddr)
-	conn, err := net.ListenTCP("tcp", localTCPAddr)
+	listener, err := net.ListenTCP("tcp", localTCPAddr)
 	if err != nil {
 		log.Error().Msgf("could listen on TCP socket: %s", err)
 		return nil, err
 	}
+	runCtx, stop := forwardingContext(ctx, c.Context())
 	go func() {
+		defer stop()
+		stopContextClose := context.AfterFunc(runCtx, func() { _ = listener.Close() })
+		defer stopContextClose()
+		defer listener.Close()
 		for {
-			conn, err := conn.AcceptTCP()
+			conn, err := listener.AcceptTCP()
 			if err != nil {
-				log.Error().Msgf("could read on UDP socket: %s", err)
+				if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+					log.Error().Msgf("could not accept on TCP forwarding listener: %s", err)
+				}
 				return
 			}
 			peer, ok := conn.RemoteAddr().(*net.TCPAddr)
@@ -1259,10 +1353,10 @@ func (c *Client) ForwardTCP(ctx context.Context, localTCPAddr *net.TCPAddr, remo
 				log.Error().Msgf("could open new UDP forwarding channel: %s", err)
 				return
 			}
-			forwardTCPInBackground(ctx, forwardingChannel, conn)
+			forwardTCPInBackground(runCtx, forwardingChannel, conn)
 		}
 	}()
-	return conn.Addr().(*net.TCPAddr), nil
+	return listener.Addr().(*net.TCPAddr), nil
 }
 
 // readReverseSetupAck waits up to `timeout` for the server to write a single
@@ -1409,6 +1503,9 @@ func (c *Client) ReverseUDPWithInterface(ctx context.Context, clientTargetAddr *
 			return serverBindAddr, err
 		}
 		if _, err := resolveMulticastInterface(multicastInterface); err != nil {
+			return serverBindAddr, err
+		}
+		if err := c.Conversation.RegisterMulticastDirection(clientTargetAddr, ssh3.MulticastSubscribe); err != nil {
 			return serverBindAddr, err
 		}
 	}

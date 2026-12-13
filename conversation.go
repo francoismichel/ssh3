@@ -49,6 +49,9 @@ type Conversation struct {
 	peerVersion               Version
 	authorizationPolicy       AuthorizationPolicy
 	closeOnce                 sync.Once
+	multicastDirectionsMu     sync.Mutex
+	multicastDirectionsClosed bool
+	multicastDirections       *MulticastDirectionRegistry
 
 	channelsAcceptQueue *util.AcceptQueue[Channel]
 }
@@ -59,6 +62,18 @@ func (c *Conversation) SetAuthorizationPolicy(policy AuthorizationPolicy) {
 
 func (c *Conversation) AuthorizationPolicy() AuthorizationPolicy {
 	return c.authorizationPolicy
+}
+
+func (c *Conversation) RegisterMulticastDirection(group *net.UDPAddr, direction MulticastDirection) error {
+	c.multicastDirectionsMu.Lock()
+	defer c.multicastDirectionsMu.Unlock()
+	if c.multicastDirectionsClosed {
+		return ErrMulticastDirectionClosed
+	}
+	if c.multicastDirections == nil {
+		c.multicastDirections = NewMulticastDirectionRegistry()
+	}
+	return c.multicastDirections.Register(group, direction)
 }
 
 func GenerateConversationID(tls *tls.ConnectionState) (convID ConversationID, err error) {
@@ -453,6 +468,7 @@ func (c *Conversation) OpenUDPForwardingChannel(maxPacketSize uint64, datagramsQ
 	channel.setDatagramSender(c.getDatagramSenderForChannel(channel.ChannelID()))
 	channel.maybeSendHeader()
 	c.channelsManager.addChannel(channel)
+	channel.startDatagramCloseMonitor()
 	return &UDPForwardingChannelImpl{Channel: channel, RemoteAddr: remoteAddr, SourcePort: uint16(localAddr.Port)}, nil
 }
 
@@ -550,6 +566,7 @@ func (c *Conversation) OpenUDPReverseForwardingChannel(maxPacketSize uint64, dat
 	channel.setDatagramSender(c.getDatagramSenderForChannel(channel.ChannelID()))
 	channel.maybeSendHeader()
 	c.channelsManager.addChannel(channel)
+	channel.startDatagramCloseMonitor()
 	return &UDPOpenReverseForwardingChannelImpl{Channel: channel, BindAddr: bindAddr, PeerAddr: peerAddr}, nil
 }
 
@@ -558,6 +575,9 @@ func (c *Conversation) AcceptChannel(ctx context.Context) (Channel, error) {
 		if channel := c.channelsAcceptQueue.Next(); channel != nil {
 			channel.confirmChannel(c.maxPacketSize)
 			c.channelsManager.addChannel(channel)
+			if channel.ChannelType() == "cmxsafe-direct-udp-v1" || channel.ChannelType() == "cmxsafe-open-reverse-udp-v1" {
+				channel.startDatagramCloseMonitor()
+			}
 			return channel, nil
 		}
 		select {
@@ -582,7 +602,10 @@ func (c *Conversation) AddDatagram(ctx context.Context, datagram []byte) error {
 	if err != nil {
 		return err
 	}
-	return channel.waitAddDatagram(ctx, payload)
+	if !channel.addDatagram(payload) {
+		return fmt.Errorf("%w: channel %d datagram queue is full or closed", errPendingDatagramDropped, channelID)
+	}
+	return nil
 }
 
 func (c *Conversation) Close() {
@@ -591,6 +614,12 @@ func (c *Conversation) Close() {
 		// listeners blocked in Accept) are released without waiting for the
 		// control stream close to complete.
 		c.cancelContext(nil)
+		c.multicastDirectionsMu.Lock()
+		c.multicastDirectionsClosed = true
+		if c.multicastDirections != nil {
+			c.multicastDirections.Close()
+		}
+		c.multicastDirectionsMu.Unlock()
 		if c.channelsManager != nil {
 			c.channelsManager.close()
 		}

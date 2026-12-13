@@ -99,6 +99,34 @@ func TestServeUDPForwardListenerClosesOnContextCancellation(t *testing.T) {
 	}
 }
 
+func TestForwardingContextClosesListenerOnConversationCancellation(t *testing.T) {
+	conversationCtx, closeConversation := context.WithCancel(context.Background())
+	runCtx, stop := forwardingContext(context.Background(), conversationCtx)
+	defer stop()
+	conn := newBlockingUDPForwardConn()
+	done := make(chan struct{})
+	go func() {
+		serveUDPForwardListener(runCtx, conn, &net.UDPAddr{IP: net.ParseIP("ff35::1"), Port: 24101}, func(*net.UDPAddr, *net.UDPAddr) (udpForwardDatagramChannel, error) {
+			return nil, errors.New("opener must not run")
+		})
+		close(done)
+	}()
+	select {
+	case <-conn.readStarted:
+	case <-time.After(time.Second):
+		t.Fatal("UDP forwarding listener did not start")
+	}
+	closeConversation()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("UDP forwarding listener survived conversation cancellation")
+	}
+	if got := conn.closeCalls.Load(); got != 1 {
+		t.Fatalf("listener Close called %d times, want once", got)
+	}
+}
+
 func TestUDPForwardingSetEnforcesSourceLimitAndClosesChannels(t *testing.T) {
 	set := newUDPForwardingSet(maxUDPForwardSources)
 	channels := make([]*testUDPForwardChannel, maxUDPForwardSources)
@@ -121,6 +149,27 @@ func TestUDPForwardingSetEnforcesSourceLimitAndClosesChannels(t *testing.T) {
 	}
 	if got := extra.closeCalls.Load(); got != 0 {
 		t.Fatalf("rejected channel Close called %d times", got)
+	}
+}
+
+func TestUDPForwardingSetExpiresIdleSourceAndRecoversCapacity(t *testing.T) {
+	set := newUDPForwardingSetWithIdleTimeout(1, time.Minute)
+	channel := newTestUDPForwardChannel()
+	if _, err := set.add("[2001:db8::1]:10001", channel); err != nil {
+		t.Fatal(err)
+	}
+	if err := set.hasCapacity(); !errors.Is(err, errUDPForwardSourceLimit) {
+		t.Fatalf("capacity before expiry = %v, want %v", err, errUDPForwardSourceLimit)
+	}
+	set.expireIdle(time.Now().Add(2 * time.Minute))
+	if err := set.hasCapacity(); err != nil {
+		t.Fatalf("capacity after expiry: %v", err)
+	}
+	if got := channel.closeCalls.Load(); got != 1 {
+		t.Fatalf("expired channel Close called %d times, want once", got)
+	}
+	if _, ok := set.get("[2001:db8::1]:10001"); ok {
+		t.Fatal("expired source remained registered")
 	}
 }
 
