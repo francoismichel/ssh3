@@ -4,10 +4,9 @@
 name: Build release
 
 on:
-  release:
-    types: 
-      - created
-      - edited
+  # Legacy upstream release matrix. CMXsafe releases are built by the pinned,
+  # signed cmxsafe-release.yml workflow and must not be mutated afterward.
+  workflow_dispatch:
 
 permissions:
     contents: write
@@ -21,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.variant.imgname }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Get musl source
@@ -37,15 +36,16 @@ jobs:
       - name: Set a different ld for each arch # ugly but there are no working flags to explicitly set the ld to use...
         run: sudo cp /usr/bin/x86_64-linux-gnu-ld /usr/bin/amd64-ld && sudo cp /tmp/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc /usr/bin/arm64-ld
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.21.x'
+          go-version-file: go.mod
+          cache: true
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v5
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           # either 'goreleaser' (default) or 'goreleaser-pro'
           distribution: goreleaser
-          version: latest
+          version: v1.26.2
           args: release --verbose --clean --config .goreleaser-${{ matrix.variant.releaserfile }}.yml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

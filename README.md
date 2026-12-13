@@ -9,6 +9,108 @@
 > but we need some time to come up with a nice permanent name.
 
 # SSH3: faster and rich secure shell using HTTP/3
+
+> **CMXsafe identity/mirror fork.** This branch is based on SSH3 pull request
+> [#166](https://github.com/francoismichel/ssh3/pull/166) and adds the strict,
+> versioned CMXsafe socket path described below. It is not wire-compatible with
+> legacy direct/reverse forwarding: peers fail clearly instead of silently
+> losing identity metadata.
+
+## CMXsafe Identity and Mirror Sockets
+
+### Platform scope
+
+The CMXsafe integration in this fork is **Linux-only**. It depends on Linux
+Unix-socket credential and descriptor-passing APIs (`SO_PEERCRED`,
+`SCM_RIGHTS`), UID-owned sockets and the Linux endpoint address manager.
+macOS, Windows and BSD builds from upstream SSH3 are not supported by this
+branch. The inherited portability workflows remain available for manual
+upstream comparison, but do not run automatically on pull requests.
+
+For a direct TCP/UDP forward, the SSH3 client sends a CMXsafe-v1 header carrying
+only the source port it observed at ingress. It never supplies a source IP. The
+gateway derives the canonical IPv6 identity from the authenticated Unix UID and
+asks the separately installed `ssh3-uid-helper` v2 daemon to create a socket
+bound to that IPv6 and observed port. The descriptor is returned with
+`SCM_RIGHTS`; there is no root-owned network-socket fallback.
+
+For reverse TCP/UDP, the gateway sends the peer tuple it actually observed to
+the SSH3 client. The client validates that it is a non-reserved IPv6 address
+and an unprivileged port, asks `cmxsafe-endpointd` to install the peer `/128`,
+and creates the target connection with `LocalAddr` equal to that peer tuple.
+The address lease is released when forwarding ends. Failure to contact either
+helper fails the affected channel closed.
+
+Runtime dependencies:
+
+- `ssh3-uid-helper` protocol v2 at `/run/ssh3-helper/helper.sock`. The v2 request
+  assigns bytes 22..23 of the v1 reserved field to the observed source port;
+  operations 6/7 explicitly connect to or join an IPv6 multicast group while
+  preserving the same 40-byte request. UID remains the only supplied identity
+  and the daemon derives source IPv6.
+  The client was derived from Younes Douici's original
+  [`ssh3-uid-helper`](https://github.com/YounesD75/ssh3-uid-helper) work, with
+  permission from the rights holder, and carries Apache-2.0 attribution.
+- `cmxsafe-endpointd` v1 at `/run/cmxsafe/endpointd.sock`, overridable with
+  `CMXSAFE_ENDPOINTD_SOCK`. Requests are `v1 ensure/release peer <lease_id>`,
+  where `lease_id` is the SSH3 channel ID. Endpointd binds that lease to the
+  Unix `SO_PEERCRED` identity (PID and process start time), never to caller-
+  provided process ownership text.
+
+The gateway and endpoint must have the canonical IPv6 addresses configured as
+specified by CMXsafe. IPv4, loopback, link-local, zero/privileged mirror ports,
+unknown protocol versions, and missing helpers are rejected. Multicast is
+available only through the explicit protocol-v2 UDP operations: a permitted
+forward may connect from the authenticated endpoint's canonical IPv6 to an
+unscoped IPv6 multicast group, and a permitted reverse forward may obtain a
+reusable socket bound to the exact `group:port` and joined to that group on the
+helper's operator-pinned interface. Each authorized session owns one such
+socket; the kernel performs fanout to sockets joined to the same group/port.
+The exact bind excludes unrelated unicast traffic sent to the same port.
+
+When a client-side `-forward-udp` listens on a multicast group, or a
+`-reverse-udp` delivers to a local multicast group, the client additionally
+requires `-multicast-interface IFACE`. The interface must exist, be up,
+multicast-capable and non-loopback. SSH3 binds the exact group, joins only that
+interface, and closes the membership and all per-source channels with the
+conversation. It never falls back to joining every interface. These
+exceptions do not make a multicast address a canonical identity or relax the
+UID ownership check on returned descriptors.
+
+CMXsafe multicast v1 is deliberately single-direction per `group:port` and
+SSH3 conversation. `-forward-udp` latches that tuple to publish;
+`-reverse-udp` latches it to subscribe. Repeating channels in the same
+direction is allowed, but attempting both directions for the same tuple fails
+closed on both the client and gateway. This prevents a locally delivered
+subscription datagram from being captured and published back into the group.
+Switching direction requires a new conversation (the control-plane mode change
+already requires a restart). A conversation may latch or reserve at most 256
+distinct multicast tuples and may own at most 64 distinct multicast reverse
+listeners; duplicate listeners are rejected. Failed setup attempts roll back
+their direction reservation. Each UDP listener keeps at most 256 source
+channels and expires an idle source after two minutes when new capacity is
+needed.
+
+Library integrations must give `client.Dial` exclusive ownership of the QUIC
+connection. This fork supports one SSH3 conversation per client QUIC
+connection; `Client.Close` closes both the conversation and that transport so
+the gateway can revoke conversation-scoped listeners immediately. Callers must
+not reuse the same `quic.Conn` for another conversation.
+
+Verification for this fork:
+
+```bash
+gofmt -w <modified-go-files>
+go test ./...
+go test -race ./...
+go build ./cmd/ssh3 ./cmd/ssh3-server
+```
+
+The automatic `CMXsafe Linux` GitHub Actions workflow runs those checks on
+Ubuntu 22.04 for pushes, pull requests and manual dispatch. Kernel-level E2E
+tests additionally require compatible `ssh3-uid-helper` v2 and
+`cmxsafe-endpointd` v1 daemons and are therefore run in the privileged CMXsafe
+test environment rather than on an unconfigured hosted runner.
 SSH3 is a complete revisit of the SSH
 protocol, mapping its semantics on top of the HTTP mechanisms. It comes from our research work and we (researchers) recently proposed it as an [Internet-Draft](https://www.ietf.org/how/ids/) ([draft-michel-remote-terminal-http3-00](https://datatracker.ietf.org/doc/draft-michel-remote-terminal-http3/)).
 
@@ -168,6 +270,67 @@ If you have existing certificates and keys, you can run the server as follows to
 
     ssh3-server -cert /path/to/cert/or/fullchain -key /path/to/cert/private/key -url-path /ssh3
 
+#### CMXsafe direct gateway trust
+
+CMXsafe can trust a gateway certificate directly, without a public or private
+CA. Start every replica of one logical gateway with the same certificate and
+private key mounted read-only:
+
+    ssh3-server -cmxsafe-gateway-name gateway-a.cmxsafe \
+      -cert /run/cmxsafe/tls/cert.pem -key /run/cmxsafe/tls/key.pem
+
+Strict gateway mode requires TLS 1.3 and validates the certificate before
+binding: it must be a currently valid non-CA leaf, explicitly allow
+`ServerAuth`, and contain the exact logical gateway name as a SAN. Certificate
+autogeneration is rejected in this mode.
+
+Provision the dedicated long-lived Ed25519 certificate before starting the
+gateway (the command refuses to overwrite either destination):
+
+    ssh3-cmxsafe-cert -gateway-name gateway-a.cmxsafe \
+      -cert /run/cmxsafe/tls/cert.pem -key /run/cmxsafe/tls/key.pem
+
+The certificate is self-signed, valid for 1,000 years, and contains exactly
+the requested DNS name or IP address as its SAN. The command prints its
+SHA-256 DER fingerprint for the trust manifest and its UTC `not_after` value.
+The private key is written with mode `0600` and the certificate with `0644`.
+Normal certificate validity checks remain enabled on the server and client.
+
+The client consumes a versioned manifest next to the pinned PEM files:
+
+```json
+{
+  "version": 1,
+  "gateway_id": "gateway-a",
+  "server_name": "gateway-a.cmxsafe",
+  "certificates": [
+    {
+      "state": "active",
+      "certificate_file": "active.pem",
+      "sha256": "<SHA-256 of certificate DER>"
+    },
+    {
+      "state": "next",
+      "certificate_file": "next.pem",
+      "sha256": "<SHA-256 of certificate DER>"
+    }
+  ]
+}
+```
+
+Connect with `-cmxsafe-gateway-trust /path/to/manifest.json`. This mode uses
+only the exact `active`/`next` certificates: it does not use system roots,
+`known_hosts`, TOFU, or `-insecure`. Proxy jumps require a distinct
+`-cmxsafe-proxy-gateway-trust` manifest so proxy and destination trust cannot
+be mixed. The bundle contains no gateway private key.
+
+CMXsafe releases are published only from `cmxsafe-v*` tags. Each prerelease
+contains reproducible Linux `amd64` and `arm64` bundles, SHA-256 checksums, an
+SPDX SBOM, a `cmxsafe-component.json` capability manifest, a keyless Sigstore
+bundle for `SHA256SUMS`, and GitHub build provenance. The dashboard must pin an
+approved artifact digest; it must not download a mutable branch or build SSH3
+at runtime.
+
 > [!NOTE]
 > Similarly to OpenSSH, the server must be run with root priviledges to log in as other users.
 
@@ -175,6 +338,55 @@ If you have existing certificates and keys, you can run the server as follows to
 By default, the SSH3 server will look for identities in the `~/.ssh/authorized_keys` and `~/.ssh3/authorized_identities` files for each user.
 `~/.ssh3/authorized_identities` allows new identities such as OpenID Connect (`oidc`) discussed [below](#openid-connect-authentication-still-experimental).
 Popular key types such as `rsa`, `ed25519` and keys in the OpenSSH format can be used.
+
+For public-key identities, SSH3 enforces the OpenSSH options emitted by
+CMXsafe: `command="..."`, `no-pty`, `permitopen="..."`,
+`permitlisten="..."`, `no-port-forwarding`, `no-agent-forwarding`,
+`no-X11-forwarding`, `restrict`, and `port-forwarding`. Unknown or malformed
+options fail closed. Forwarding permissions accept IP literals (or `*`), and
+apply to TCP and UDP. A forced command receives the requested command only in
+`SSH_ORIGINAL_COMMAND` and runs with the authenticated user's UID, primary GID,
+and supplementary groups.
+
+CMXsafe public-key authentication binds the signed JWT `jti` claim to the
+conversation identifier derived from the TLS exporter.  The signed `iat` and
+`exp` claims remain present for wire compatibility and must describe a short,
+internally consistent interval, but they are not compared with the server wall
+clock.  A proof captured from one QUIC/TLS connection therefore cannot be
+replayed in another, while loss or manipulation of NTP cannot deny public-key
+authentication.  This exception is limited to public-key identities; OIDC
+tokens retain their normal time-based validation.
+
+#### CMXsafe session lifecycle hooks
+
+Strict CMXsafe gateway mode can optionally invoke external lifecycle hooks:
+
+```bash
+ssh3-server \
+  -cmxsafe-gateway-name gateway.example \
+  -cmxsafe-session-start-hook /usr/libexec/cmxsafe-session-start \
+  -cmxsafe-session-end-hook /usr/libexec/cmxsafe-session-end \
+  -cmxsafe-session-hook-timeout 5s \
+  -cert /run/cmxsafe/active.pem -key /run/cmxsafe/active.key
+```
+
+The start hook runs synchronously after authentication and policy loading but
+before the server accepts any channel. A failure or timeout rejects the
+conversation. The end hook runs exactly once when the conversation handler
+returns, including after a failed start, so it can remove a partial allocation.
+Its failure is logged without command output or hook environment values and
+does not replace the conversation result.
+
+Hooks are executed directly, without a shell or interpolated arguments. Both
+receive `CMXSAFE_USERNAME`, the same `CMXSAFE_SESSION_ID`, and
+`CMXSAFE_SERVER_ID` in their environment. Both IDs are 32 cryptographically
+random bytes encoded as lowercase hexadecimal. The session ID is an opaque
+lease identifier unique to the conversation. The server ID is generated once
+when the hooks are configured, remains stable for the life of that server
+process, and changes after a restart. Failure to generate either ID fails
+closed. Hook paths must be absolute. These flags are rejected unless
+`-cmxsafe-gateway-name` enables strict CMXsafe mode; when they are omitted,
+server behavior is unchanged.
 
 ### Using the SSH3 client
 Once you have an SSH3 server running, you can connect to it using the SSH3 client similarly to what
@@ -192,10 +404,14 @@ Usage of ssh3:
         if set, do classical password authentication
   -forward-agent
         if set, forwards ssh agent to be used with sshv2 connections on the remote host
+  -no-session
+        do not open a remote session; keep configured forwards active until the connection closes or a signal is received (OpenSSH -N equivalent)
   -forward-tcp string
         if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport
   -forward-udp string
         if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport
+  -multicast-interface string
+        endpoint interface used for local UDP multicast membership and delivery; required for multicast local listeners/targets
   -proxy-jump string
     	if set, performs a proxy jump using the specified remote host as proxy
   -insecure
@@ -230,6 +446,23 @@ While discouraged, you can connect to your server using passwords (if explicitly
 with the following command:
 
       ssh3 -use-password username@my-server.example.org/my-secret-path
+
+#### Forwarding without a remote session
+
+Use `-no-session` (the SSH3 equivalent of OpenSSH's `-N`) when the connection
+exists only to carry direct or reverse forwards. The client establishes every
+configured forward and then remains active until it receives `SIGINT`,
+`SIGTERM`, or `SIGHUP`, or until the SSH3 connection closes. It does not open a
+session channel, request a shell, execute a remote command, or trigger a forced
+command configured for session channels.
+
+For example, keep a reverse TCP forward active without starting a remote shell:
+
+      ssh3 -no-session -reverse-tcp 9000/127.0.0.1@9000/:: \
+        username@my-server.example.org/my-secret-path
+
+`-no-session` cannot be combined with a remote command or `-forward-agent`.
+Without this flag, the existing shell/command behavior is unchanged.
 
 #### Config-based session establishment
 `ssh3` parses your OpenSSH config. Currently, it only handles the `Hostname`; `User`, `Port` and `IdentityFile` OpenSSH options.

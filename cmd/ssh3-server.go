@@ -13,7 +13,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	_ "net/http/pprof"
@@ -34,6 +37,16 @@ import (
 	util "github.com/francoismichel/ssh3/util"
 	"github.com/francoismichel/ssh3/util/unix_util"
 )
+
+func dropOversizedDatagram(err error) bool {
+	var tooLarge *quic.DatagramTooLargeError
+	if !errors.As(err, &tooLarge) {
+		return false
+	}
+	log.Warn().Int64("max_datagram_payload_size", tooLarge.MaxDatagramPayloadSize).
+		Msg("dropping oversized UDP datagram while QUIC path MTU converges")
+	return true
+}
 
 var signals = map[string]os.Signal{
 	"SIGABRT":   syscall.Signal(0x6),
@@ -165,6 +178,9 @@ func forwardUDPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 			}
 			err = channel.SendDatagram(buf[:n])
 			if err != nil {
+				if dropOversizedDatagram(err) {
+					continue
+				}
 				log.Error().Msgf("could send datagram on channel: %s", err)
 				return
 			}
@@ -173,7 +189,15 @@ func forwardUDPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 }
 
 func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net.TCPConn) {
+	var pumps sync.WaitGroup
+	pumps.Add(2)
+	stopContextClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		channel.CancelRead()
+		channel.Close()
+	})
 	go func() {
+		defer pumps.Done()
 		defer conn.CloseWrite()
 		for {
 			select {
@@ -214,6 +238,7 @@ func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 	}()
 
 	go func() {
+		defer pumps.Done()
 		defer channel.Close()
 		defer conn.CloseRead()
 		buf := make([]byte, channel.MaxPacketSize())
@@ -246,6 +271,104 @@ func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 				return
 			}
 		}
+	}()
+	go func() {
+		pumps.Wait()
+		stopContextClose()
+		_ = conn.Close()
+		channel.Close()
+	}()
+}
+
+func forwardReverseTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net.TCPConn) {
+	var pumps sync.WaitGroup
+	pumps.Add(2)
+	stopContextClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		channel.CancelRead()
+		channel.Close()
+	})
+	go func() {
+		defer pumps.Done()
+		defer channel.Close()
+		defer conn.CloseRead()
+		buf := make([]byte, channel.MaxPacketSize())
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			n, err := conn.Read(buf)
+			if err != nil && err != io.EOF {
+				log.Error().Msgf("could read data on TCP socket: %s", err)
+				return
+			}
+			_, errWrite := channel.WriteData(buf[:n], ssh3Messages.SSH_EXTENDED_DATA_NONE)
+			if errWrite != nil {
+				switch quicErr := errWrite.(type) {
+				case *quic.StreamError:
+					if quicErr.Remote && quicErr.ErrorCode == 42 {
+						log.Info().Msgf("writing was canceled by the remote, closing the socket: %s", errWrite)
+					} else {
+						log.Error().Msgf("unhandled quic stream error: %+v", quicErr)
+					}
+				default:
+					log.Error().Msgf("could send data on channel: %s", errWrite)
+				}
+				return
+			}
+			if err == io.EOF {
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer pumps.Done()
+		defer conn.CloseWrite()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			genericMessage, err := channel.NextMessage()
+			if err == io.EOF {
+				log.Info().Msgf("eof on reverse-tcp-forwarding channel %d", channel.ChannelID())
+			} else if err != nil {
+				log.Error().Msgf("could get message from tcp forwarding channel: %s", err)
+				return
+			}
+
+			// nothing to process
+			if genericMessage == nil {
+				return
+			}
+
+			switch message := genericMessage.(type) {
+			case *ssh3Messages.DataOrExtendedDataMessage:
+				if message.DataType == ssh3Messages.SSH_EXTENDED_DATA_NONE {
+					_, err := conn.Write([]byte(message.Data))
+					if err != nil {
+						log.Error().Msgf("could not write data on TCP socket: %s", err)
+						// signal the write error to the peer
+						channel.CancelRead()
+						return
+					}
+				} else {
+					log.Warn().Msgf("ignoring message data of unexpected type %d on TCP forwarding channel %d", message.DataType, channel.ChannelID())
+				}
+			default:
+				log.Warn().Msgf("ignoring message of type %T on TCP forwarding channel %d", message, channel.ChannelID())
+			}
+		}
+	}()
+	go func() {
+		pumps.Wait()
+		stopContextClose()
+		_ = conn.Close()
+		channel.Close()
 	}()
 }
 
@@ -377,7 +500,10 @@ func execCmdInBackground(channel ssh3.Channel, openPty *openPty, user *unix_util
 	return nil
 }
 
-func newPtyReq(user *unix_util.User, channel ssh3.Channel, request ssh3Messages.PtyRequest, wantReply bool) error {
+func newPtyReq(user *unix_util.User, policy ssh3.AuthorizationPolicy, channel ssh3.Channel, request ssh3Messages.PtyRequest, wantReply bool) error {
+	if policy.NoPTY {
+		return fmt.Errorf("PTY denied by authenticated identity policy")
+	}
 	var session *runningSession
 	session, ok := runningSessions.Get(channel)
 	if !ok {
@@ -413,7 +539,10 @@ func newX11Req(user *unix_util.User, channel ssh3.Channel, request ssh3Messages.
 	return fmt.Errorf("%T not implemented", request)
 }
 
-func newCommand(user *unix_util.User, channel ssh3.Channel, loginShell bool, command string, args ...string) error {
+func newCommand(user *unix_util.User, channel ssh3.Channel, loginShell bool, originalCommand *string, command string, args ...string) error {
+	if originalCommand != nil && strings.IndexByte(*originalCommand, 0) >= 0 {
+		return fmt.Errorf("original command contains NUL")
+	}
 	var session *runningSession
 	session, ok := runningSessions.Get(channel)
 	if !ok {
@@ -462,6 +591,9 @@ func newCommand(user *unix_util.User, channel ssh3.Channel, loginShell bool, com
 	if err != nil {
 		return err
 	}
+	if originalCommand != nil {
+		cmd.Env = append(cmd.Env, "SSH_ORIGINAL_COMMAND="+*originalCommand)
+	}
 
 	runningCommand := &runningCommand{
 		Cmd:     *cmd,
@@ -477,13 +609,20 @@ func newCommand(user *unix_util.User, channel ssh3.Channel, loginShell bool, com
 	return execCmdInBackground(channel, session.pty, user, session.runningCmd, session.authAgentSocketPath)
 }
 
-func newShellReq(user *unix_util.User, channel ssh3.Channel, wantReply bool) error {
-	return newCommand(user, channel, true, user.Shell)
+func newShellReq(user *unix_util.User, policy ssh3.AuthorizationPolicy, channel ssh3.Channel, wantReply bool) error {
+	if policy.HasForceCommand {
+		originalCommand := ""
+		return newCommand(user, channel, false, &originalCommand, user.Shell, "-c", policy.ForceCommand)
+	}
+	return newCommand(user, channel, true, nil, user.Shell)
 }
 
 // similar behaviour to OpenSSH; exec requests are just pasted in the user's shell
-func newCommandInShellReq(user *unix_util.User, channel ssh3.Channel, wantReply bool, command string) error {
-	return newCommand(user, channel, false, user.Shell, "-c", command)
+func newCommandInShellReq(user *unix_util.User, policy ssh3.AuthorizationPolicy, channel ssh3.Channel, wantReply bool, command string) error {
+	if policy.HasForceCommand {
+		return newCommand(user, channel, false, &command, user.Shell, "-c", policy.ForceCommand)
+	}
+	return newCommand(user, channel, false, nil, user.Shell, "-c", command)
 }
 
 func newSubsystemReq(user *unix_util.User, channel ssh3.Channel, request ssh3Messages.SubsystemRequest, wantReply bool) error {
@@ -529,26 +668,538 @@ func newExitSignalReq(user *unix_util.User, channel ssh3.Channel, request ssh3Me
 }
 
 func handleUDPForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, channel *ssh3.UDPForwardingChannelImpl) error {
-	// TODO: currently, the rights for socket creation are not checked. The socket is opened with the process's uid and gid
-	// Not sure how to handled that in go since we cannot temporarily change the uid/gid without potentially impacting every
-	// other goroutine
-	conn, err := net.DialUDP("udp", nil, channel.RemoteAddr)
+	if !conv.AuthorizationPolicy().CanOpen(channel.RemoteAddr.IP, channel.RemoteAddr.Port) {
+		return fmt.Errorf("UDP forwarding to %s denied by authenticated identity policy", channel.RemoteAddr)
+	}
+	var directionReservation *ssh3.MulticastDirectionReservation
+	if channel.RemoteAddr.IP.IsMulticast() {
+		var err error
+		directionReservation, err = conv.ReserveMulticastDirection(channel.RemoteAddr, ssh3.MulticastPublish)
+		if err != nil {
+			return err
+		}
+		defer directionReservation.Rollback()
+	}
+	if user.Uid > uint64(^uint32(0)) {
+		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
+	}
+	conn, err := dialIdentityUDP(uint32(user.Uid), channel.SourcePort, channel.RemoteAddr)
 	if err != nil {
 		return err
+	}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			conn.Close()
+			return fmt.Errorf("commit multicast publish direction for %s: %w", channel.RemoteAddr, err)
+		}
 	}
 	forwardUDPInBackground(ctx, channel, conn)
 	return nil
 }
 
 func handleTCPForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, channel *ssh3.TCPForwardingChannelImpl) error {
-	// TODO: currently, the rights for socket creation are not checked. The socket is opened with the process's uid and gid
-	// Not sure how to handled that in go since we cannot temporarily change the uid/gid without potentially impacting every
-	// other goroutine
-	conn, err := net.DialTCP("tcp", nil, channel.RemoteAddr)
+	if !conv.AuthorizationPolicy().CanOpen(channel.RemoteAddr.IP, channel.RemoteAddr.Port) {
+		return fmt.Errorf("TCP forwarding to %s denied by authenticated identity policy", channel.RemoteAddr)
+	}
+	if user.Uid > uint64(^uint32(0)) {
+		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
+	}
+	conn, err := dialIdentityTCP(uint32(user.Uid), channel.SourcePort, channel.RemoteAddr)
 	if err != nil {
 		return err
 	}
 	forwardTCPInBackground(ctx, channel, conn)
+	return nil
+}
+
+// Wire-protocol for the reverse-forward setup acknowledgement.  After
+// receiving a request-reverse-{tcp,udp} channel the server attempts to open
+// the requested listener and immediately writes a single status byte back to
+// the client on the same channel using the ssh3.ReverseSetupAck{OK,Fail}
+// constants (see channel.go).
+//
+// writeReverseSetupAck sends one such status message.  The caller is
+// responsible for tearing down any resources (listener, channel) if the
+// write fails: a successful Listen* followed by a failed ack write means
+// the client has timed us out and the listener would otherwise be orphaned
+// on this side.
+type reverseSetupChannel interface {
+	WriteData([]byte, ssh3Messages.SSHDataType) (int, error)
+	Close()
+}
+
+func writeReverseSetupAck(channel reverseSetupChannel, status byte, reason string) error {
+	buf := append([]byte{status}, []byte(reason)...)
+	if _, err := channel.WriteData(buf, ssh3Messages.SSH_EXTENDED_DATA_NONE); err != nil {
+		return fmt.Errorf("write reverse-forward setup ack: %w", err)
+	}
+	return nil
+}
+
+// acknowledgeReverseSetup completes the one-message setup exchange. The
+// listener has its own conversation-scoped lifetime; retaining this request
+// channel after a successful acknowledgement would only leak it in the
+// conversation's channel registry.
+func acknowledgeReverseSetup(channel reverseSetupChannel) error {
+	if err := writeReverseSetupAck(channel, ssh3.ReverseSetupAckOK, ""); err != nil {
+		return err
+	}
+	channel.Close()
+	return nil
+}
+
+type reverseTCPListener interface {
+	AcceptTCP() (*net.TCPConn, error)
+	Close() error
+}
+
+// serveTCPReverseListener owns listener for exactly the lifetime of ctx (or
+// until the accept loop fails). Closing is guarded because context
+// cancellation and an accept failure can happen concurrently.
+func serveTCPReverseListener(ctx context.Context, localAddr *net.TCPAddr, listener reverseTCPListener, handleConn func(*net.TCPConn) error) {
+	var closeOnce sync.Once
+	closeListener := func() {
+		closeOnce.Do(func() { _ = listener.Close() })
+	}
+	stopContextClose := context.AfterFunc(ctx, closeListener)
+	defer func() {
+		stopContextClose()
+		closeListener()
+	}()
+
+	for {
+		conn, err := listener.AcceptTCP()
+		if err != nil {
+			if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Error().Msgf("could not accept on TCP listener %s: %s", localAddr, err)
+			}
+			return
+		}
+		if err := handleConn(conn); err != nil {
+			conn.Close()
+			log.Error().Msgf("could not handle connection on reverse TCP listener %s: %s", localAddr, err)
+			return
+		}
+	}
+}
+
+// Copied from client.go ForwardTCP()
+func handleTCPReverseForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, channel *ssh3.TCPReverseForwardingChannelImpl) error {
+	if !conv.AuthorizationPolicy().CanListen(channel.LocalAddr.IP, channel.LocalAddr.Port) {
+		err := fmt.Errorf("reverse TCP listener %s denied by authenticated identity policy", channel.LocalAddr)
+		_ = writeReverseSetupAck(channel, ssh3.ReverseSetupAckFail, err.Error())
+		channel.Close()
+		return err
+	}
+	if user.Uid > uint64(^uint32(0)) {
+		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
+	}
+	conn, err := listenIdentityTCP(uint32(user.Uid), channel.LocalAddr)
+	if err != nil {
+		log.Error().Msgf("could not listen on TCP %s: %s", channel.LocalAddr, err)
+		// Best-effort: tell the client why we are giving up.  We do not
+		// care if this ack write also fails - the channel is about to
+		// be closed and the client will see EOF.
+		_ = writeReverseSetupAck(channel, ssh3.ReverseSetupAckFail, fmt.Sprintf("listen tcp %s: %s", channel.LocalAddr, err))
+		channel.Close()
+		return err
+	}
+	if ackErr := acknowledgeReverseSetup(channel); ackErr != nil {
+		// We successfully opened the listener but the client is no
+		// longer there to receive our confirmation (e.g. it hit its
+		// own ack timeout).  Closing the listener here prevents a
+		// resource leak: without this, the socket would stay bound
+		// and silently accept connections that nobody would ever
+		// relay through the QUIC tunnel.
+		log.Error().Msgf("reverse TCP %s: ack write failed, closing orphan listener: %s", channel.LocalAddr, ackErr)
+		conn.Close()
+		channel.Close()
+		return ackErr
+	}
+
+	go serveTCPReverseListener(ctx, channel.LocalAddr, conn, func(conn *net.TCPConn) error {
+		peer, ok := conn.RemoteAddr().(*net.TCPAddr)
+		if !ok || peer.IP.To4() != nil || peer.IP.To16() == nil || peer.Port == 0 {
+			conn.Close()
+			log.Error().Msgf("CMXsafe reverse TCP requires an observed IPv6 peer tuple, got %v", conn.RemoteAddr())
+			return nil
+		}
+		forwardingChannel, err := conv.OpenTCPReverseForwardingChannel(30000, 10, channel.LocalAddr, peer)
+		if err != nil {
+			return fmt.Errorf("open new TCP reverse forwarding channel: %w", err)
+		}
+		forwardReverseTCPInBackground(ctx, forwardingChannel, conn)
+		return nil
+	})
+	return nil
+}
+
+const (
+	maxUDPReverseSources                        = 256
+	udpReverseSourceIdleTimeout                 = 2 * time.Minute
+	maxMulticastReverseListenersPerConversation = 64
+)
+
+var (
+	errUDPReverseSourceLimit             = errors.New("reverse UDP source limit reached")
+	errUDPReverseForwardingsClosed       = errors.New("reverse UDP forwarding set is closed")
+	errMulticastReverseListenerDuplicate = errors.New("multicast reverse listener already exists in this conversation")
+	errMulticastReverseListenerLimit     = errors.New("multicast reverse listener limit reached")
+)
+
+type multicastReverseListenerRegistry struct {
+	mu      sync.Mutex
+	max     int
+	entries map[string]struct{}
+}
+
+func newMulticastReverseListenerRegistry(max int) *multicastReverseListenerRegistry {
+	return &multicastReverseListenerRegistry{max: max, entries: make(map[string]struct{})}
+}
+
+func (registry *multicastReverseListenerRegistry) reserve(address *net.UDPAddr) (string, error) {
+	if address == nil || !address.IP.IsMulticast() {
+		return "", errors.New("multicast listener reservation requires a multicast address")
+	}
+	key := address.String()
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if _, exists := registry.entries[key]; exists {
+		return "", fmt.Errorf("%w: %s", errMulticastReverseListenerDuplicate, key)
+	}
+	if len(registry.entries) >= registry.max {
+		return "", fmt.Errorf("%w: maximum %d", errMulticastReverseListenerLimit, registry.max)
+	}
+	registry.entries[key] = struct{}{}
+	return key, nil
+}
+
+func (registry *multicastReverseListenerRegistry) release(key string) {
+	if key == "" {
+		return
+	}
+	registry.mu.Lock()
+	delete(registry.entries, key)
+	registry.mu.Unlock()
+}
+
+type reverseUDPPacketConn interface {
+	ReadFromUDP([]byte) (int, *net.UDPAddr, error)
+	WriteToUDP([]byte, *net.UDPAddr) (int, error)
+	Close() error
+}
+
+type reverseUDPDatagramChannel interface {
+	ReceiveDatagram(context.Context) ([]byte, error)
+	SendDatagram([]byte) error
+	Close()
+}
+
+type reverseUDPForwarding struct {
+	channel      reverseUDPDatagramChannel
+	lastActivity time.Time
+	closeOnce    sync.Once
+}
+
+func (forwarding *reverseUDPForwarding) close() {
+	forwarding.closeOnce.Do(forwarding.channel.Close)
+}
+
+// reverseUDPForwardingSet bounds all peer-specific channels owned by one
+// reverse listener. A peer can disappear concurrently with the read loop, so
+// removals are conditional on the exact forwarding instance.
+type reverseUDPForwardingSet struct {
+	mu          sync.Mutex
+	max         int
+	idleTimeout time.Duration
+	closed      bool
+	bySource    map[string]*reverseUDPForwarding
+}
+
+func newReverseUDPForwardingSet(max int) *reverseUDPForwardingSet {
+	return newReverseUDPForwardingSetWithIdleTimeout(max, udpReverseSourceIdleTimeout)
+}
+
+func newReverseUDPForwardingSetWithIdleTimeout(max int, idleTimeout time.Duration) *reverseUDPForwardingSet {
+	return &reverseUDPForwardingSet{
+		max:         max,
+		idleTimeout: idleTimeout,
+		bySource:    make(map[string]*reverseUDPForwarding),
+	}
+}
+
+func (set *reverseUDPForwardingSet) get(source string) (*reverseUDPForwarding, bool) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	if ok {
+		forwarding.lastActivity = time.Now()
+	}
+	return forwarding, ok
+}
+
+func (set *reverseUDPForwardingSet) touch(source string, expected *reverseUDPForwarding) bool {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	if !ok || forwarding != expected {
+		return false
+	}
+	forwarding.lastActivity = time.Now()
+	return true
+}
+
+func (set *reverseUDPForwardingSet) expireIdle(now time.Time) {
+	set.mu.Lock()
+	if set.closed || set.idleTimeout <= 0 {
+		set.mu.Unlock()
+		return
+	}
+	expired := make([]*reverseUDPForwarding, 0)
+	for source, forwarding := range set.bySource {
+		if now.Sub(forwarding.lastActivity) >= set.idleTimeout {
+			delete(set.bySource, source)
+			expired = append(expired, forwarding)
+		}
+	}
+	set.mu.Unlock()
+	for _, forwarding := range expired {
+		forwarding.close()
+	}
+}
+
+func (set *reverseUDPForwardingSet) hasCapacity() error {
+	set.expireIdle(time.Now())
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return errUDPReverseForwardingsClosed
+	}
+	if len(set.bySource) >= set.max {
+		return errUDPReverseSourceLimit
+	}
+	return nil
+}
+
+func (set *reverseUDPForwardingSet) add(source string, channel reverseUDPDatagramChannel) (*reverseUDPForwarding, error) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return nil, errUDPReverseForwardingsClosed
+	}
+	if forwarding, ok := set.bySource[source]; ok {
+		return forwarding, nil
+	}
+	if len(set.bySource) >= set.max {
+		return nil, errUDPReverseSourceLimit
+	}
+	forwarding := &reverseUDPForwarding{channel: channel, lastActivity: time.Now()}
+	set.bySource[source] = forwarding
+	return forwarding, nil
+}
+
+func (set *reverseUDPForwardingSet) remove(source string, expected *reverseUDPForwarding) {
+	set.mu.Lock()
+	forwarding, ok := set.bySource[source]
+	if ok && forwarding == expected {
+		delete(set.bySource, source)
+	} else {
+		forwarding = nil
+	}
+	set.mu.Unlock()
+	if forwarding != nil {
+		forwarding.close()
+	}
+}
+
+func (set *reverseUDPForwardingSet) closeAll() {
+	set.mu.Lock()
+	set.closed = true
+	forwardings := make([]*reverseUDPForwarding, 0, len(set.bySource))
+	for source, forwarding := range set.bySource {
+		forwardings = append(forwardings, forwarding)
+		delete(set.bySource, source)
+	}
+	set.mu.Unlock()
+	for _, forwarding := range forwardings {
+		forwarding.close()
+	}
+}
+
+// serveUDPReverseListener owns conn, every peer-specific SSH3 channel and all
+// of their goroutines for exactly the lifetime of ctx (or until the socket
+// fails). This is especially important for multicast joins: closing conn is
+// what removes the kernel membership when an authenticated session ends.
+func serveUDPReverseListener(
+	ctx context.Context,
+	localAddr *net.UDPAddr,
+	conn reverseUDPPacketConn,
+	openChannel func(*net.UDPAddr) (reverseUDPDatagramChannel, error),
+) {
+	runCtx, cancel := context.WithCancel(ctx)
+	forwardings := newReverseUDPForwardingSet(maxUDPReverseSources)
+	var goroutines sync.WaitGroup
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() { _ = conn.Close() })
+	}
+	stopContextClose := context.AfterFunc(runCtx, closeConn)
+	defer func() {
+		cancel()
+		stopContextClose()
+		closeConn()
+		forwardings.closeAll()
+		goroutines.Wait()
+	}()
+
+	buf := make([]byte, 1500)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Error().Msgf("could not read on reverse UDP socket %s: %s", localAddr, err)
+			}
+			return
+		}
+		if addr.IP.To4() != nil || addr.IP.To16() == nil || addr.Port == 0 {
+			log.Error().Msgf("CMXsafe reverse UDP requires an observed IPv6 peer tuple, got %v", addr)
+			continue
+		}
+
+		// Do not retain memory owned by the net package beyond this iteration.
+		peer := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+		source := peer.String()
+		forwarding, ok := forwardings.get(source)
+		if !ok {
+			if err := forwardings.hasCapacity(); err != nil {
+				if errors.Is(err, errUDPReverseSourceLimit) {
+					log.Warn().Int("max_sources", maxUDPReverseSources).
+						Msgf("dropping datagram from new reverse UDP source %s", source)
+					continue
+				}
+				return
+			}
+
+			channel, err := openChannel(peer)
+			if err != nil {
+				log.Error().Msgf("could not open new UDP reverse forwarding channel: %s", err)
+				return
+			}
+			forwarding, err = forwardings.add(source, channel)
+			if err != nil {
+				channel.Close()
+				if errors.Is(err, errUDPReverseSourceLimit) {
+					continue
+				}
+				return
+			}
+
+			goroutines.Add(1)
+			go func(source string, peer *net.UDPAddr, forwarding *reverseUDPForwarding) {
+				defer goroutines.Done()
+				defer forwardings.remove(source, forwarding)
+				for {
+					dgram, err := forwarding.channel.ReceiveDatagram(runCtx)
+					if err != nil {
+						if runCtx.Err() == nil {
+							log.Error().Msgf("could not receive datagram on reverse UDP channel: %s", err)
+						}
+						return
+					}
+					if !forwardings.touch(source, forwarding) {
+						return
+					}
+					if _, err := conn.WriteToUDP(dgram, peer); err != nil {
+						if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+							log.Error().Msgf("could not write datagram on reverse UDP socket: %s", err)
+						}
+						return
+					}
+				}
+			}(source, peer, forwarding)
+		}
+
+		if err := forwarding.channel.SendDatagram(buf[:n]); err != nil {
+			if dropOversizedDatagram(err) {
+				continue
+			}
+			forwardings.remove(source, forwarding)
+			log.Error().Msgf("could not send reverse UDP datagram: %s", err)
+			return
+		}
+	}
+}
+
+func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, multicastListeners *multicastReverseListenerRegistry, ch *ssh3.UDPReverseForwardingChannelImpl) error {
+	if !conv.AuthorizationPolicy().CanListen(ch.LocalAddr.IP, ch.LocalAddr.Port) {
+		err := fmt.Errorf("reverse UDP listener %s denied by authenticated identity policy", ch.LocalAddr)
+		_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
+		ch.Close()
+		return err
+	}
+	if user.Uid > uint64(^uint32(0)) {
+		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
+	}
+	var multicastReservation string
+	var directionReservation *ssh3.MulticastDirectionReservation
+	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
+		var err error
+		directionReservation, err = conv.ReserveMulticastDirection(ch.LocalAddr, ssh3.MulticastSubscribe)
+		if err != nil {
+			_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
+			ch.Close()
+			return err
+		}
+		defer directionReservation.Rollback()
+		multicastReservation, err = multicastListeners.reserve(ch.LocalAddr)
+		if err != nil {
+			_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
+			ch.Close()
+			return err
+		}
+	}
+	reservationOwnedByHandler := multicastReservation != ""
+	defer func() {
+		if reservationOwnedByHandler {
+			multicastListeners.release(multicastReservation)
+		}
+	}()
+	var conn *net.UDPConn
+	var err error
+	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
+		conn, err = bindIdentityUDPMulticast(uint32(user.Uid), ch.LocalAddr)
+	} else {
+		conn, err = bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
+	}
+	if err != nil {
+		log.Error().Msgf("could not listen on UDP %s: %s", ch.LocalAddr, err)
+		_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, fmt.Sprintf("listen udp %s: %s", ch.LocalAddr, err))
+		ch.Close()
+		return err
+	}
+	if ackErr := acknowledgeReverseSetup(ch); ackErr != nil {
+		// See handleTCPReverseForwardingChannel for the rationale: a
+		// successful Listen followed by a failed ack write must not
+		// leave the listener bound on this side.
+		log.Error().Msgf("reverse UDP %s: ack write failed, closing orphan listener: %s", ch.LocalAddr, ackErr)
+		conn.Close()
+		ch.Close()
+		return ackErr
+	}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			conn.Close()
+			ch.Close()
+			return fmt.Errorf("commit multicast subscribe direction for %s: %w", ch.LocalAddr, err)
+		}
+	}
+	go func() {
+		defer multicastListeners.release(multicastReservation)
+		serveUDPReverseListener(ctx, ch.LocalAddr, conn, func(addr *net.UDPAddr) (reverseUDPDatagramChannel, error) {
+			return conv.OpenUDPReverseForwardingChannel(30000, 10, ch.LocalAddr, addr)
+		})
+	}()
+	reservationOwnedByHandler = false
 	return nil
 }
 
@@ -641,6 +1292,7 @@ func openAgentSocketAndForwardAgent(parent context.Context, conv *ssh3.Conversat
 	ctx, cancel := context.WithCancelCause(parent)
 	sockPath, err := unix_util.NewUnixSocketPath()
 	if err != nil {
+		cancel(err)
 		return "", err
 	}
 
@@ -648,6 +1300,7 @@ func openAgentSocketAndForwardAgent(parent context.Context, conv *ssh3.Conversat
 	agentSock, err := listener.Listen(ctx, "unix", sockPath)
 	if err != nil {
 		log.Error().Msgf("could not listen on agent socket: %s", err.Error())
+		cancel(err)
 		return "", err
 	}
 
@@ -655,11 +1308,13 @@ func openAgentSocketAndForwardAgent(parent context.Context, conv *ssh3.Conversat
 	err = os.Chown(sockDir, int(user.Uid), int(user.Gid))
 	if err != nil {
 		log.Error().Msgf("could chown the directory of the listening socket at %s: %s", sockPath, err.Error())
+		cancel(err)
 		return "", err
 	}
 	err = os.Chown(sockPath, int(user.Uid), int(user.Gid))
 	if err != nil {
 		log.Error().Msgf("could chown the listening socket at %s: %s", sockPath, err.Error())
+		cancel(err)
 		return "", err
 	}
 
@@ -692,6 +1347,10 @@ func ServerMain() int {
 		"that will be stored at the paths indicated by the -cert and -key args (they must not already exist)")
 	certPath := flag.String("cert", "./cert.pem", "the filename of the server certificate (or fullchain)")
 	keyPath := flag.String("key", "./priv.key", "the filename of the certificate private key")
+	cmxsafeGatewayName := flag.String("cmxsafe-gateway-name", "", "logical CMXsafe gateway name; enables strict direct-trust TLS mode")
+	cmxsafeSessionStartHook := flag.String("cmxsafe-session-start-hook", "", "absolute executable path invoked after CMXsafe authentication and before accepting channels")
+	cmxsafeSessionEndHook := flag.String("cmxsafe-session-end-hook", "", "absolute executable path invoked once when a CMXsafe conversation ends")
+	cmxsafeSessionHookTimeout := flag.Duration("cmxsafe-session-hook-timeout", 5*time.Second, "maximum runtime for each CMXsafe session hook")
 	var autogenCertificates autogenCertificates
 	flag.Var(&autogenCertificates, "generate-public-cert", "Automatically produce and use a valid public certificate using"+
 		"Let's Encrypt for the provided domain name. The flag can be used several times to generate several certificates."+
@@ -703,6 +1362,14 @@ func ServerMain() int {
 		flag.BoolVar(&enablePasswordLogin, "enable-password-login", false, "if set, enable password authentication (disabled by default)")
 	}
 	flag.Parse()
+	if err := validateCMXsafeSessionHookConfiguration(*cmxsafeGatewayName, *cmxsafeSessionStartHook, *cmxsafeSessionEndHook, *cmxsafeSessionHookTimeout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return -1
+	}
+	if *cmxsafeGatewayName != "" && (*generateSelfSignedCert || len(autogenCertificates) != 0) {
+		fmt.Fprintln(os.Stderr, "CMXsafe gateway mode requires an explicitly provisioned -cert/-key pair and cannot generate certificates")
+		return -1
+	}
 
 	if *displayVersion {
 		fmt.Fprintln(os.Stdout, filepath.Base(os.Args[0]), "version", ssh3.GetCurrentSoftwareVersion())
@@ -823,13 +1490,25 @@ func ServerMain() int {
 			fmt.Fprintf(os.Stderr, "Could not load -cert and -key pair: %s\n", err)
 			return -1
 		}
+		if *cmxsafeGatewayName != "" {
+			if err := validateGatewayServerKeyPair(certificate, *cmxsafeGatewayName, time.Now()); err != nil {
+				fmt.Fprintf(os.Stderr, "invalid CMXsafe gateway certificate: %s\n", err)
+				return -1
+			}
+			tlsConfig.MinVersion = tls.VersionTLS13
+			tlsConfig.MaxVersion = tls.VersionTLS13
+		}
 		tlsConfig.Certificates = append(tlsConfig.Certificates, certificate)
 	}
 
 	log.Debug().Msgf("version %s", ssh3.GetCurrentSoftwareVersion())
 
 	quicConf := &quic.Config{
-		Allow0RTT: true,
+		Allow0RTT:             false,
+		KeepAlivePeriod:       1 * time.Second,
+		EnableDatagrams:       true,
+		MaxIncomingStreams:    10000, // client-initiated bidi streams allowed
+		MaxIncomingUniStreams: 10000, // client-initiated uni streams allowed
 	}
 
 	var err error
@@ -837,17 +1516,32 @@ func ServerMain() int {
 	server := http3.Server{
 		Handler:         nil,
 		Addr:            *bindAddr,
-		QuicConfig:      quicConf,
+		QUICConfig:      quicConf,
 		EnableDatagrams: true,
 		TLSConfig:       tlsConfig,
 	}
 
 	mux := http.NewServeMux()
+	sessionHooks, err := newCMXsafeSessionHooks(*cmxsafeSessionStartHook, *cmxsafeSessionEndHook, *cmxsafeSessionHookTimeout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return -1
+	}
 	ssh3Server := ssh3.NewServer(30000, 10, &server, func(authenticatedUsername string, conv *ssh3.Conversation) error {
 		authenticatedUser, err := unix_util.GetUser(authenticatedUsername)
 		if err != nil {
 			return err
 		}
+		authorizationPolicy := conv.AuthorizationPolicy()
+		if !authorizationPolicy.Initialized {
+			return fmt.Errorf("authenticated conversation has no authorization policy")
+		}
+		finishSessionHooks, err := sessionHooks.begin(conv.Context(), authenticatedUsername)
+		if err != nil {
+			return err
+		}
+		defer finishSessionHooks()
+		multicastListeners := newMulticastReverseListenerRegistry(maxMulticastReverseListenersPerConversation)
 		for {
 			channel, err := conv.AcceptChannel(conv.Context())
 			if err != nil {
@@ -856,9 +1550,23 @@ func ServerMain() int {
 
 			switch c := channel.(type) {
 			case *ssh3.UDPForwardingChannelImpl:
-				handleUDPForwardingChannel(conv.Context(), authenticatedUser, conv, c)
+				if err := handleUDPForwardingChannel(conv.Context(), authenticatedUser, conv, c); err != nil {
+					log.Error().Err(err).Uint64("channel_id", uint64(c.ChannelID())).Msg("handle UDP forwarding channel")
+					c.Close()
+				}
 			case *ssh3.TCPForwardingChannelImpl:
-				handleTCPForwardingChannel(conv.Context(), authenticatedUser, conv, c)
+				if err := handleTCPForwardingChannel(conv.Context(), authenticatedUser, conv, c); err != nil {
+					log.Error().Err(err).Uint64("channel_id", uint64(c.ChannelID())).Msg("handle TCP forwarding channel")
+					c.Close()
+				}
+			case *ssh3.TCPReverseForwardingChannelImpl:
+				if err := handleTCPReverseForwardingChannel(conv.Context(), authenticatedUser, conv, c); err != nil {
+					log.Error().Err(err).Uint64("channel_id", uint64(c.ChannelID())).Msg("handle reverse TCP forwarding channel")
+				}
+			case *ssh3.UDPReverseForwardingChannelImpl:
+				if err := handleUDPReverseForwardingChannel(conv.Context(), authenticatedUser, conv, multicastListeners, c); err != nil {
+					log.Error().Err(err).Uint64("channel_id", uint64(c.ChannelID())).Msg("handle reverse UDP forwarding channel")
+				}
 			default:
 				runningSessions.Insert(channel, &runningSession{
 					channelState: LARVAL,
@@ -885,13 +1593,13 @@ func ServerMain() int {
 						case *ssh3Messages.ChannelRequestMessage:
 							switch requestMessage := message.ChannelRequest.(type) {
 							case *ssh3Messages.PtyRequest:
-								err = newPtyReq(authenticatedUser, channel, *requestMessage, message.WantReply)
+								err = newPtyReq(authenticatedUser, authorizationPolicy, channel, *requestMessage, message.WantReply)
 							case *ssh3Messages.X11Request:
 								err = newX11Req(authenticatedUser, channel, *requestMessage, message.WantReply)
 							case *ssh3Messages.ShellRequest:
-								err = newShellReq(authenticatedUser, channel, message.WantReply)
+								err = newShellReq(authenticatedUser, authorizationPolicy, channel, message.WantReply)
 							case *ssh3Messages.ExecRequest:
-								err = newCommandInShellReq(authenticatedUser, channel, message.WantReply, requestMessage.Command)
+								err = newCommandInShellReq(authenticatedUser, authorizationPolicy, channel, message.WantReply, requestMessage.Command)
 							case *ssh3Messages.SubsystemRequest:
 								err = newSubsystemReq(authenticatedUser, channel, *requestMessage, message.WantReply)
 							case *ssh3Messages.WindowChangeRequest:
@@ -907,7 +1615,11 @@ func ServerMain() int {
 							runningSession, ok := runningSessions.Get(channel)
 							if ok && runningSession.channelState == LARVAL {
 								if message.Data == string("forward-agent") {
-									runningSession.authAgentSocketPath, err = openAgentSocketAndForwardAgent(conv.Context(), conv, authenticatedUser)
+									if authorizationPolicy.NoAgentForwarding {
+										err = fmt.Errorf("agent forwarding denied by authenticated identity policy")
+									} else {
+										runningSession.authAgentSocketPath, err = openAgentSocketAndForwardAgent(conv.Context(), conv, authenticatedUser)
+									}
 								} else {
 									// invalid data on larval state
 									err = fmt.Errorf("invalid data on ssh channel with LARVAL state")
@@ -937,7 +1649,7 @@ func ServerMain() int {
 	outputMessage := fmt.Sprintf("Server started, listening on %s%s", *bindAddr, *urlPath)
 	fmt.Fprintln(os.Stderr, outputMessage)
 	log.Info().Msg(outputMessage)
-	err = server.ListenAndServe()
+	err = ssh3Server.ListenAndServe(10)
 
 	if err != nil {
 		log.Error().Msgf("error while serving HTTP connection: %s", err)

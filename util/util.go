@@ -155,6 +155,20 @@ func (q *DatagramsQueue) WaitAdd(ctx context.Context, datagram []byte) error {
 	}
 }
 
+// WaitAddUntilClosed is WaitAdd with an additional channel-lifetime signal.
+// Datagram channels use it so a local channel close cannot leave a producer
+// blocked behind a full queue until the whole conversation ends.
+func (q *DatagramsQueue) WaitAddUntilClosed(ctx context.Context, closed <-chan struct{}, datagram []byte) error {
+	select {
+	case q.c <- datagram:
+		return nil
+	case <-closed:
+		return net.ErrClosed
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
 func (q *DatagramsQueue) Next() []byte {
 	select {
 	case datagram := <-q.c:
@@ -168,6 +182,18 @@ func (q *DatagramsQueue) WaitNext(ctx context.Context) ([]byte, error) {
 	select {
 	case datagram := <-q.c:
 		return datagram, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// WaitNextUntilClosed is WaitNext with an additional channel-lifetime signal.
+func (q *DatagramsQueue) WaitNextUntilClosed(ctx context.Context, closed <-chan struct{}) ([]byte, error) {
+	select {
+	case datagram := <-q.c:
+		return datagram, nil
+	case <-closed:
+		return nil, net.ErrClosed
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	}

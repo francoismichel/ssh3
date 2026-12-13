@@ -13,12 +13,15 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/signal"
 	osuser "os/user"
 	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/francoismichel/ssh3"
@@ -48,8 +51,8 @@ func homedir() string {
 // Prepares the QUIC connection that will be used by SSH3
 // If non-nil, use udpConn as transport (can be used for proxy jump)
 // Otherwise, create a UDPConn from udp://host:port
-func setupQUICConnection(ctx context.Context, skipHostVerification bool, keylog io.Writer, ssh3Dir string, certPool *x509.CertPool, knownHostsPath string, knownHosts ssh3.KnownHosts,
-	oidcConfig []*oidc.OIDCConfig, options *client_config.Config, proxyRemoteAddr *net.UDPAddr, tty *os.File) (quic.EarlyConnection, int) {
+func setupQUICConnection(ctx context.Context, skipHostVerification bool, gatewayTrust *gatewayTrustBundle, keylog io.Writer, ssh3Dir string, certPool *x509.CertPool, knownHostsPath string, knownHosts ssh3.KnownHosts,
+	oidcConfig []*oidc.OIDCConfig, options *client_config.Config, proxyRemoteAddr *net.UDPAddr, tty *os.File) (*quic.Conn, int) {
 
 	var err error
 	remoteAddr := proxyRemoteAddr
@@ -92,30 +95,43 @@ func setupQUICConnection(ctx context.Context, skipHostVerification bool, keylog 
 		KeyLogWriter:       keylog,
 		ServerName:         options.Hostname(),
 	}
+	if gatewayTrust != nil {
+		tlsConf = gatewayTrust.tlsConfig(keylog)
+	}
 
 	var qconf quic.Config
 
-	qconf.MaxIncomingStreams = 10
-	qconf.Allow0RTT = true
+	qconf.MaxIncomingUniStreams = 10000
+	qconf.MaxIncomingStreams = 10000
+	qconf.Allow0RTT = false
 	qconf.EnableDatagrams = true
 	qconf.KeepAlivePeriod = 1 * time.Second
+	if proxyRemoteAddr != nil {
+		// The inner QUIC connection is carried in SSH3 datagrams. Start at the
+		// QUIC minimum so the outer connection has room for its HTTP/3 context
+		// and SSH3 channel identifiers while path MTU discovery converges.
+		qconf.InitialPacketSize = 1200
+		qconf.DisablePathMTUDiscovery = true
+	}
 
-	if certs, ok := knownHosts[options.CanonicalHostFormat()]; ok {
-		foundSelfsignedSSH3 := false
+	if gatewayTrust == nil {
+		if certs, ok := knownHosts[options.CanonicalHostFormat()]; ok {
+			foundSelfsignedSSH3 := false
 
-		for _, cert := range certs {
-			certPool.AddCert(cert)
-			if cert.VerifyHostname("selfsigned.ssh3") == nil {
-				foundSelfsignedSSH3 = true
+			for _, cert := range certs {
+				certPool.AddCert(cert)
+				if cert.VerifyHostname("selfsigned.ssh3") == nil {
+					foundSelfsignedSSH3 = true
+				}
 			}
-		}
 
-		// If no IP SAN was in the cert, then assume the self-signed cert at least matches the .ssh3 TLD
-		if foundSelfsignedSSH3 {
-			// Put "ssh3" as ServerName so that the TLS verification can succeed
-			// Otherwise, TLS refuses to validate a certificate without IP SANs
-			// if the hostname is an IP address.
-			tlsConf.ServerName = "selfsigned.ssh3"
+			// If no IP SAN was in the cert, then assume the self-signed cert at least matches the .ssh3 TLD
+			if foundSelfsignedSSH3 {
+				// Put "ssh3" as ServerName so that the TLS verification can succeed
+				// Otherwise, TLS refuses to validate a certificate without IP SANs
+				// if the hostname is an IP address.
+				tlsConf.ServerName = "selfsigned.ssh3"
+			}
 		}
 	}
 
@@ -126,6 +142,10 @@ func setupQUICConnection(ctx context.Context, skipHostVerification bool, keylog 
 		tlsConf,
 		&qconf)
 	if err != nil {
+		if gatewayTrust != nil {
+			log.Error().Msgf("gateway %q failed direct certificate verification: %s", gatewayTrust.GatewayID, err)
+			return nil, -1
+		}
 		if transportErr, ok := err.(*quic.TransportError); ok {
 			if transportErr.ErrorCode.IsCryptoError() {
 				log.Debug().Msgf("received QUIC crypto error on first connection attempt: %s", err)
@@ -206,26 +226,182 @@ func setupQUICConnection(ctx context.Context, skipHostVerification bool, keylog 
 	return qClient, 0
 }
 
-func parseAddrPort(addrPort string) (localPort int, remoteIP net.IP, remotePort int, err error) {
-	array := strings.Split(addrPort, "/")
-	localPort, err = strconv.Atoi(array[0])
-	if err != nil {
-		return 0, nil, 0, fmt.Errorf("could not convert %s to int: %s", array[0], err)
-	} else if localPort > 0xFFFF {
-		return 0, nil, 0, fmt.Errorf("UDP port too large %d", localPort)
+func parseAddrPort(addrPort string) (localIP net.IP, localPort int, remoteIP net.IP, remotePort int, err error) {
+	array := strings.Split(addrPort, "@")
+	if len(array) != 2 {
+		return nil, 0, nil, 0, fmt.Errorf("expected <port>/<ip>@<port>/<ip>, got %q", addrPort)
 	}
-	array = strings.Split(array[1], "@")
-	remoteIP = net.ParseIP(array[0])
+	subarray := strings.Split(array[0], "/")
+	if len(subarray) != 2 {
+		return nil, 0, nil, 0, fmt.Errorf("expected <port>/<ip> on the left of '@', got %q", array[0])
+	}
+	localIP = net.ParseIP(subarray[1])
+	if localIP == nil {
+		return nil, 0, nil, 0, fmt.Errorf("could not parse IP %s", subarray[1])
+	}
+	localPort, err = strconv.Atoi(subarray[0])
+	if err != nil {
+		return nil, 0, nil, 0, fmt.Errorf("could not convert %s to int: %s", subarray[0], err)
+	} else if localPort < 0 || localPort > 0xFFFF {
+		return nil, 0, nil, 0, fmt.Errorf("port out of range [0, 65535]: %d", localPort)
+	}
+	subarray = strings.Split(array[1], "/")
+	if len(subarray) != 2 {
+		return nil, 0, nil, 0, fmt.Errorf("expected <port>/<ip> on the right of '@', got %q", array[1])
+	}
+	remoteIP = net.ParseIP(subarray[1])
 	if remoteIP == nil {
-		return 0, nil, 0, fmt.Errorf("could not parse IP %s", array[0])
+		return nil, 0, nil, 0, fmt.Errorf("could not parse IP %s", subarray[1])
 	}
-	remotePort, err = strconv.Atoi(array[1])
+	remotePort, err = strconv.Atoi(subarray[0])
 	if err != nil {
-		return 0, nil, 0, fmt.Errorf("could not convert %s to int: %s", array[1], err)
-	} else if remotePort > 0xFFFF {
-		return 0, nil, 0, fmt.Errorf("UDP port too large %d", remotePort)
+		return nil, 0, nil, 0, fmt.Errorf("could not convert %s to int: %s", array[0], err)
+	} else if remotePort < 0 || remotePort > 0xFFFF {
+		return nil, 0, nil, 0, fmt.Errorf("port out of range [0, 65535]: %d", remotePort)
 	}
-	return localPort, remoteIP, remotePort, err
+	return localIP, localPort, remoteIP, remotePort, err
+}
+
+// stringList is a flag.Value that collects every -flag occurrence into a
+// slice, so users can pass e.g.
+//
+//	-forward-tcp A1 -forward-tcp A2
+//
+// instead of being limited to a single -forward-tcp value.
+type stringList []string
+
+func (s *stringList) String() string     { return strings.Join(*s, ", ") }
+func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
+
+// localIPOrLoopback picks a sensible bind IP for the "local" side of a
+// forward/reverse spec when the user did not explicitly specify one (the
+// historical PR-148 syntax always forces a /<ip> suffix, but if the user
+// gave 0.0.0.0 we still honour it).  Both arguments come from parseAddrPort
+// in the order (localIP, remoteIP); the address family of localIP is aligned
+// to remoteIP's, defaulting to the matching loopback if no parseable address
+// was given.
+func localIPOrLoopback(localIP, remoteIP net.IP) (net.IP, error) {
+	if remoteIP.To4() != nil {
+		if localIP.To4() != nil {
+			return localIP.To4(), nil
+		}
+		return net.IPv4(127, 0, 0, 1), nil
+	}
+	if remoteIP.To16() != nil {
+		if localIP.To16() != nil {
+			return localIP.To16(), nil
+		}
+		return net.IPv6loopback, nil
+	}
+	return nil, fmt.Errorf("unrecognized IP length %d", len(remoteIP))
+}
+
+// tcpPair represents one parsed -forward-tcp / -reverse-tcp specification.
+// The naming follows the wire-protocol convention used by ssh3:
+//   - clientLocal  = address on the client side (forward: where the client
+//     listens; reverse: where the client dials back to).
+//   - serverRemote = address on the server side (forward: where the server
+//     dials to; reverse: where the server listens).
+type tcpPair struct {
+	clientLocal  *net.TCPAddr
+	serverRemote *net.TCPAddr
+	source       string
+}
+
+type udpPair struct {
+	clientLocal  *net.UDPAddr
+	serverRemote *net.UDPAddr
+	source       string
+}
+
+type udpForwardStarter interface {
+	ForwardUDPWithInterface(context.Context, *net.UDPAddr, *net.UDPAddr, string) (*net.UDPAddr, error)
+}
+
+type udpReverseStarter interface {
+	ReverseUDPWithInterface(context.Context, *net.UDPAddr, *net.UDPAddr, string) (*net.UDPAddr, error)
+}
+
+func startConfiguredUDPForward(ctx context.Context, forwarder udpForwardStarter, pair udpPair, multicastInterface string) error {
+	_, err := forwarder.ForwardUDPWithInterface(ctx, pair.clientLocal, pair.serverRemote, multicastInterface)
+	return err
+}
+
+func startConfiguredUDPReverse(ctx context.Context, forwarder udpReverseStarter, pair udpPair, multicastInterface string) error {
+	_, err := forwarder.ReverseUDPWithInterface(ctx, pair.clientLocal, pair.serverRemote, multicastInterface)
+	return err
+}
+
+func parseTCPPair(spec string) (tcpPair, error) {
+	localIP, localPort, remoteIP, remotePort, err := parseAddrPort(spec)
+	if err != nil {
+		return tcpPair{}, err
+	}
+	boundLocalIP, err := localIPOrLoopback(localIP, remoteIP)
+	if err != nil {
+		return tcpPair{}, err
+	}
+	return tcpPair{
+		clientLocal:  &net.TCPAddr{IP: boundLocalIP, Port: localPort},
+		serverRemote: &net.TCPAddr{IP: remoteIP, Port: remotePort},
+		source:       spec,
+	}, nil
+}
+
+func parseUDPPair(spec string) (udpPair, error) {
+	localIP, localPort, remoteIP, remotePort, err := parseAddrPort(spec)
+	if err != nil {
+		return udpPair{}, err
+	}
+	boundLocalIP, err := localIPOrLoopback(localIP, remoteIP)
+	if err != nil {
+		return udpPair{}, err
+	}
+	return udpPair{
+		clientLocal:  &net.UDPAddr{IP: boundLocalIP, Port: localPort},
+		serverRemote: &net.UDPAddr{IP: remoteIP, Port: remotePort},
+		source:       spec,
+	}, nil
+}
+
+// parseTCPPairList expands one repeated-flag value into one or more tcpPair
+// values.  A single value may carry several comma-separated specs (kept for
+// backwards compatibility with PR-148's "multicast" UDP syntax, also accepted
+// for TCP for symmetry).
+func parseTCPPairList(values []string) ([]tcpPair, error) {
+	var out []tcpPair
+	for _, raw := range values {
+		for _, p := range strings.Split(raw, ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			pair, err := parseTCPPair(p)
+			if err != nil {
+				return nil, fmt.Errorf("TCP forwarding spec %q: %w", p, err)
+			}
+			out = append(out, pair)
+		}
+	}
+	return out, nil
+}
+
+func parseUDPPairList(values []string) ([]udpPair, error) {
+	var out []udpPair
+	for _, raw := range values {
+		for _, p := range strings.Split(raw, ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			pair, err := parseUDPPair(p)
+			if err != nil {
+				return nil, fmt.Errorf("UDP forwarding spec %q: %w", p, err)
+			}
+			out = append(out, pair)
+		}
+	}
+	return out, nil
 }
 
 func getConfigOptions(hostUrl *url.URL, sshConfig *ssh_config.Config, optionParsers map[client_config.OptionName]client_config.OptionParser) (*client_config.Config, error) {
@@ -373,14 +549,24 @@ func ClientMain() int {
 	keyLogFile := flag.String("keylog", "", "Write QUIC TLS keys and master secret in the specified keylog file: only for debugging purpose")
 	passwordAuthentication := flag.Bool("use-password", false, "if set, do classical password authentication")
 	insecure := flag.Bool("insecure", false, "if set, skip server certificate verification")
+	gatewayTrustManifest := flag.String("cmxsafe-gateway-trust", "", "CMXsafe direct gateway trust manifest (disables system roots, known_hosts and TOFU)")
+	proxyGatewayTrustManifest := flag.String("cmxsafe-proxy-gateway-trust", "", "CMXsafe direct gateway trust manifest for the proxy-jump gateway")
 	issuerUrl := flag.String("use-oidc", "", "if set, force the use of OpenID Connect with the specified issuer url as parameter (it opens a browser window)")
 	oidcConfigFileName := flag.String("oidc-config", "", "OpenID Connect json config file containing the \"client_id\" and \"client_secret\" fields needed for most identity providers")
 	verbose := flag.Bool("v", false, "if set, enable verbose mode")
 	displayVersion := flag.Bool("version", false, "if set, displays the software version on standard output and exit")
 	noPKCE := flag.Bool("no-pkce", false, "if set perform PKCE challenge-response with oidc")
 	forwardSSHAgent := flag.Bool("forward-agent", false, "if set, forwards ssh agent to be used with sshv2 connections on the remote host")
-	forwardUDP := flag.String("forward-udp", "", "if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport")
-	forwardTCP := flag.String("forward-tcp", "", "if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport")
+	noSession := flag.Bool("no-session", false, "do not open a remote session; keep configured forwards active until the connection closes or a signal is received (OpenSSH -N equivalent)")
+	multicastInterface := flag.String("multicast-interface", "", "endpoint interface used for local UDP multicast membership and delivery; required when a forward listens on, or a reverse forward targets, a multicast group")
+	var forwardUDPSpecs stringList
+	flag.Var(&forwardUDPSpecs, "forward-udp", "if set, forward a UDP socket. Syntax: <local_bind_port>/<local_bind_ip>@<remote_port>/<remote_ip>. The client opens a UDP socket on local_bind_ip:local_bind_port and relays datagrams over the QUIC tunnel to the server, which sends them to remote_ip:remote_port. May be specified multiple times; a single value may also carry several comma-separated specs (used for UDP multicast groups).")
+	var forwardTCPSpecs stringList
+	flag.Var(&forwardTCPSpecs, "forward-tcp", "if set, forward a TCP socket. Syntax: <local_bind_port>/<local_bind_ip>@<remote_port>/<remote_ip>. The client listens on local_bind_ip:local_bind_port (use 0.0.0.0 to bind on every interface) and relays each accepted connection over the QUIC tunnel to the server, which dials remote_ip:remote_port. May be specified multiple times.")
+	var reverseTCPSpecs stringList
+	flag.Var(&reverseTCPSpecs, "reverse-tcp", "if set, request a reverse TCP forward. Syntax: <client_target_port>/<client_target_ip>@<server_bind_port>/<server_bind_ip>. The server opens a listener on server_bind_ip:server_bind_port and relays each incoming connection back to the client, which dials client_target_ip:client_target_port locally. May be specified multiple times.")
+	var reverseUDPSpecs stringList
+	flag.Var(&reverseUDPSpecs, "reverse-udp", "if set, request a reverse UDP forward. Syntax: <client_target_port>/<client_target_ip>@<server_bind_port>/<server_bind_ip>. The server opens a UDP socket on server_bind_ip:server_bind_port and relays datagrams back to the client, which sends them to client_target_ip:client_target_port locally. May be specified multiple times; a single value may also carry several comma-separated specs (used for UDP multicast groups).")
 	proxyJump := flag.String("proxy-jump", "", "if set, performs a proxy jump using the specified remote host as proxy (requires server with version >= 0.1.5)")
 
 	var flagValues []*FlagValue
@@ -398,6 +584,10 @@ func ClientMain() int {
 
 	flag.Parse()
 	args := flag.Args()
+	if *insecure && (*gatewayTrustManifest != "" || *proxyGatewayTrustManifest != "") {
+		log.Error().Msg("-insecure cannot be combined with CMXsafe direct gateway trust")
+		return -1
+	}
 
 	if *displayVersion {
 		fmt.Fprintln(os.Stdout, filepath.Base(os.Args[0]), "version", ssh3.GetCurrentSoftwareVersion())
@@ -447,9 +637,12 @@ func ClientMain() int {
 		log.Error().Msgf("there was an error when parsing known hosts: %s", err)
 	}
 
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		tty = nil
+	var tty *os.File
+	if *gatewayTrustManifest == "" && *proxyGatewayTrustManifest == "" {
+		tty, err = os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			tty = nil
+		}
 	}
 
 	urlFromParam := args[0]
@@ -457,58 +650,33 @@ func ClientMain() int {
 		urlFromParam = fmt.Sprintf("https://%s", urlFromParam)
 	}
 	command := args[1:]
-
-	var localUDPAddr *net.UDPAddr = nil
-	var remoteUDPAddr *net.UDPAddr = nil
-	var localTCPAddr *net.TCPAddr = nil
-	var remoteTCPAddr *net.TCPAddr = nil
-	if *forwardUDP != "" {
-		localPort, remoteIP, remotePort, err := parseAddrPort(*forwardUDP)
-		if err != nil {
-			log.Error().Msgf("UDP forwarding parsing error %s", err)
-		}
-		remoteUDPAddr = &net.UDPAddr{
-			IP:   remoteIP,
-			Port: remotePort,
-		}
-		if remoteIP.To4() != nil {
-			localUDPAddr = &net.UDPAddr{
-				IP:   net.IPv4(127, 0, 0, 1),
-				Port: localPort,
-			}
-		} else if remoteIP.To16() != nil {
-			localUDPAddr = &net.UDPAddr{
-				IP:   net.IPv6loopback,
-				Port: localPort,
-			}
-		} else {
-			log.Error().Msgf("Unrecognized IP length %d", len(remoteIP))
-			return -1
-		}
+	if err := validateNoSessionOptions(*noSession, *forwardSSHAgent, command); err != nil {
+		log.Error().Msg(err.Error())
+		return -1
 	}
-	if *forwardTCP != "" {
-		localPort, remoteIP, remotePort, err := parseAddrPort(*forwardTCP)
-		if err != nil {
-			log.Error().Msgf("UDP forwarding parsing error %s", err)
-		}
-		remoteTCPAddr = &net.TCPAddr{
-			IP:   remoteIP,
-			Port: remotePort,
-		}
-		if remoteIP.To4() != nil {
-			localTCPAddr = &net.TCPAddr{
-				IP:   net.IPv4(127, 0, 0, 1),
-				Port: localPort,
-			}
-		} else if remoteIP.To16() != nil {
-			localTCPAddr = &net.TCPAddr{
-				IP:   net.IPv6loopback,
-				Port: localPort,
-			}
-		} else {
-			log.Error().Msgf("Unrecognized IP length %d", len(remoteIP))
-			return -1
-		}
+
+	// Parse every -forward-tcp/-forward-udp/-reverse-tcp/-reverse-udp spec up
+	// front so that a typo aborts startup before we open any sockets or dial
+	// the server.
+	forwardTCPPairs, err := parseTCPPairList(forwardTCPSpecs)
+	if err != nil {
+		log.Error().Msgf("%s", err)
+		return -1
+	}
+	forwardUDPPairs, err := parseUDPPairList(forwardUDPSpecs)
+	if err != nil {
+		log.Error().Msgf("%s", err)
+		return -1
+	}
+	reverseTCPPairs, err := parseTCPPairList(reverseTCPSpecs)
+	if err != nil {
+		log.Error().Msgf("%s", err)
+		return -1
+	}
+	reverseUDPPairs, err := parseUDPPairList(reverseUDPSpecs)
+	if err != nil {
+		log.Error().Msgf("%s", err)
+		return -1
 	}
 
 	var sshConfig *ssh_config.Config
@@ -570,6 +738,23 @@ func ClientMain() int {
 		keyLog = f
 	}
 
+	var gatewayTrust *gatewayTrustBundle
+	if *gatewayTrustManifest != "" {
+		gatewayTrust, err = loadGatewayTrustBundle(*gatewayTrustManifest, time.Now())
+		if err != nil {
+			log.Error().Msgf("could not load CMXsafe gateway trust: %s", err)
+			return -1
+		}
+	}
+	var proxyGatewayTrust *gatewayTrustBundle
+	if *proxyGatewayTrustManifest != "" {
+		proxyGatewayTrust, err = loadGatewayTrustBundle(*proxyGatewayTrustManifest, time.Now())
+		if err != nil {
+			log.Error().Msgf("could not load CMXsafe proxy gateway trust: %s", err)
+			return -1
+		}
+	}
+
 	var cliAuthMethods []interface{}
 	// Only do privkey and agent auth if OIDC is not asked explicitly
 	if !useOIDC {
@@ -625,6 +810,14 @@ func ClientMain() int {
 			return -1
 		}
 	}
+	if *proxyGatewayTrustManifest != "" && *proxyJump == "" {
+		log.Error().Msg("-cmxsafe-proxy-gateway-trust requires a proxy jump")
+		return -1
+	}
+	if *proxyJump != "" && ((*gatewayTrustManifest == "") != (*proxyGatewayTrustManifest == "")) {
+		log.Error().Msg("CMXsafe proxy jumps require separate direct-trust manifests for both proxy and destination")
+		return -1
+	}
 
 	var proxyAddress *net.UDPAddr
 	if *proxyJump != "" {
@@ -641,7 +834,7 @@ func ClientMain() int {
 			log.Error().Msgf("Could not get connection material for proxy %s: %s", proxyParsedUrl, err)
 			return -1
 		}
-		qconn, status := setupQUICConnection(ctx, *insecure, keyLog, ssh3Dir, pool, knownHostsPath, knownHosts, oidcConfig, proxyOptions, nil, tty)
+		qconn, status := setupQUICConnection(ctx, *insecure, proxyGatewayTrust, keyLog, ssh3Dir, pool, knownHostsPath, knownHosts, oidcConfig, proxyOptions, nil, tty)
 
 		if qconn == nil {
 			if status != 0 {
@@ -650,7 +843,7 @@ func ClientMain() int {
 			return status
 		}
 
-		roundTripper := &http3.RoundTripper{
+		roundTripper := &http3.Transport{
 			EnableDatagrams: true,
 		}
 
@@ -679,7 +872,7 @@ func ClientMain() int {
 		log.Debug().Msgf("started proxy jump at %s", proxyAddress)
 	}
 
-	qconn, status := setupQUICConnection(ctx, *insecure, keyLog, ssh3Dir, pool, knownHostsPath, knownHosts, oidcConfig, options, proxyAddress, tty)
+	qconn, status := setupQUICConnection(ctx, *insecure, gatewayTrust, keyLog, ssh3Dir, pool, knownHostsPath, knownHosts, oidcConfig, options, proxyAddress, tty)
 
 	if qconn == nil {
 		if status != 0 {
@@ -688,7 +881,7 @@ func ClientMain() int {
 		return status
 	}
 
-	roundTripper := &http3.RoundTripper{
+	roundTripper := &http3.Transport{
 		EnableDatagrams: true,
 	}
 
@@ -697,19 +890,78 @@ func ClientMain() int {
 		log.Error().Msgf("could not dial %s: %s", options.CanonicalHostFormat(), err)
 		return -1
 	}
-	if localTCPAddr != nil && remoteTCPAddr != nil {
-		_, err := c.ForwardTCP(ctx, localTCPAddr, remoteTCPAddr)
-		if err != nil {
-			log.Error().Msgf("could not forward UDP: %s", err)
+	defer c.Close()
+	for _, pair := range forwardTCPPairs {
+		if _, err := c.ForwardTCP(ctx, pair.clientLocal, pair.serverRemote); err != nil {
+			log.Error().Msgf("could not forward TCP %s: %s", pair.source, err)
 			return -1
 		}
 	}
-	if localUDPAddr != nil && remoteUDPAddr != nil {
-		_, err := c.ForwardUDP(ctx, localUDPAddr, remoteUDPAddr)
-		if err != nil {
-			log.Error().Msgf("could not forward UDP: %s", err)
+	for _, pair := range forwardUDPPairs {
+		if err := startConfiguredUDPForward(ctx, c, pair, *multicastInterface); err != nil {
+			log.Error().Msgf("could not forward UDP %s: %s", pair.source, err)
 			return -1
 		}
+	}
+
+	// Reverse forwards involve a server-side bind plus a setup-ack
+	// handshake.  With a server that does not implement the ack (the
+	// PR-148 baseline) each Reverse* call blocks until its 5-second
+	// fallback timeout fires.  Doing them serially would cost up to
+	// N * 5 seconds at startup for N reverse forwards - bad enough that
+	// it would make legacy interop unusable for the autossh-style
+	// "bundle three forwards in one ssh3 invocation" workflow.  Drive
+	// the setup concurrently and abort the whole batch if any one
+	// fails (OpenSSH ExitOnForwardFailure semantics).
+	if n := len(reverseTCPPairs) + len(reverseUDPPairs); n > 0 {
+		errCh := make(chan error, n)
+		var wg sync.WaitGroup
+		for _, pair := range reverseTCPPairs {
+			pair := pair
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := c.ReverseTCP(ctx, pair.clientLocal, pair.serverRemote); err != nil {
+					errCh <- fmt.Errorf("reverse TCP %s: %w", pair.source, err)
+				}
+			}()
+		}
+		for _, pair := range reverseUDPPairs {
+			pair := pair
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := startConfiguredUDPReverse(ctx, c, pair, *multicastInterface); err != nil {
+					errCh <- fmt.Errorf("reverse UDP %s: %w", pair.source, err)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		var firstErr error
+		for e := range errCh {
+			if firstErr == nil {
+				firstErr = e
+			} else {
+				// Surface every error, but only the first one
+				// causes the non-zero exit so the user sees them all.
+				log.Error().Msgf("%s", e)
+			}
+		}
+		if firstErr != nil {
+			log.Error().Msgf("%s", firstErr)
+			return -1
+		}
+	}
+
+	if *noSession {
+		shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer stop()
+		if err := waitWithoutSession(c.Context(), shutdownCtx); err != nil {
+			log.Error().Msgf("forwarding-only connection ended: %s", err)
+			return -1
+		}
+		return 0
 	}
 
 	err = c.RunSession(tty, *forwardSSHAgent, command...)
